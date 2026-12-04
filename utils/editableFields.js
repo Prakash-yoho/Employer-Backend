@@ -127,7 +127,6 @@ export const FIELD_CATALOG = [
     f(`${H}.diplomaPercentage`, 'Diploma – Percentage', 'Education', 'number', { min: 0, max: 100 }),
     f(`${H}.diplomaGraduationYear`, 'Diploma – Year of passing', 'Education', 'number', { integer: true, min: 1950, max: CURRENT_YEAR + 1 }),
     f(`${H}.diplomaInstitution`, 'Diploma – Institution', 'Education', 'text', { min: 2, max: 150 }),
-    f(`${H}.graduationCompleted`, 'Graduation completed', 'Education', 'boolean'),
     f(`${H}.degree`, 'Graduation – Degree', 'Education', 'text', { min: 2, max: 100 }),
     f(`${H}.graduationYear`, 'Graduation – Year of passing', 'Education', 'number', { integer: true, min: 1950, max: CURRENT_YEAR + 1 }),
     f(`${H}.percentage`, 'Graduation – Percentage', 'Education', 'number', { min: 0, max: 100 }),
@@ -173,13 +172,85 @@ export const FIELD_CATALOG = [
     f('salaryAccountDetails.ifscCode', 'IFSC code', 'Salary account details', 'text', { pattern: /^[A-Z]{4}0[A-Z0-9]{6}$/, message: 'must be a valid IFSC code', upper: true }),
 ];
 
+/**
+ * CONDITIONAL RULES — mirror the employee form.
+ *   showWhen    : field applies only when the controlling field's value is in `is`
+ *                 (otherwise it is NOT mandatory, hidden for the employee and,
+ *                 when the controlling field is part of the same request, cleared).
+ *   optionalWhen: field is mandatory by default but may be left blank when the
+ *                 controlling field's value is in `is`.
+ *   minRows     : lists need at least this many rows while the field applies.
+ *   inactiveValue: value stored when the field is cleared.
+ */
+const MARRIED = { key: 'maritalStatus', is: ['Married'] };
+const DISABLED = { key: 'physicallyDisabled', is: [true] };
+const DL = { key: 'drivingLicenseAvailable', is: [true] };
+const PERM = { key: 'address.permanentAddressSameAsCurrent', is: [false] };
+const SIBS = { key: 'hasSiblings', is: [true] };
+const EXP = { key: 'employmentType', is: ['Experienced'] };
+const DIP = { key: `${H}.diplomaCompleted`, is: [true] };
+const PG = { key: `${H}.postGraduationCompleted`, is: [true] };
+const CERT = { key: `${H}.certificationsAvailable`, is: [true] };
+
+const COND = {
+    spouseName: { showWhen: MARRIED }, spouseDateOfBirth: { showWhen: MARRIED }, spouseOccupation: { showWhen: MARRIED },
+    disabilityType: { showWhen: DISABLED },
+    drivingLicenseNumber: { showWhen: DL },
+    numberOfBrothers: { showWhen: SIBS, inactiveValue: 0 },
+    numberOfSisters: { showWhen: SIBS, inactiveValue: 0 },
+    siblings: { showWhen: SIBS, minRows: 1, inactiveValue: [] },
+    totalExperience: { showWhen: EXP, inactiveValue: 0 },
+    previousEmployers: { showWhen: EXP, minRows: 1, inactiveValue: [] },
+    // 11th / 12th / graduation: mandatory unless the employee did a diploma
+    ...Object.fromEntries(['eleventhStandard', 'twelfthStandard'].flatMap((s) =>
+        ['schoolName', 'board', 'year', 'percentage'].map((x) => [`education.${s}.${x}`, { optionalWhen: DIP }]))),
+    ...Object.fromEntries(['degree', 'graduationYear', 'percentage', 'college', 'university']
+        .map((x) => [`${H}.${x}`, { optionalWhen: DIP }])),
+    // diploma / post-graduation / certification details: only when "Yes"
+    ...Object.fromEntries(['diplomaCourse', 'diplomaPercentage', 'diplomaGraduationYear', 'diplomaInstitution']
+        .map((x) => [`${H}.${x}`, { showWhen: DIP }])),
+    ...Object.fromEntries(['pgDegree', 'pgPercentage', 'pgGraduationYear', 'pgCollege', 'pgUniversity']
+        .map((x) => [`${H}.${x}`, { showWhen: PG }])),
+    [`${H}.certificationDetails`]: { showWhen: CERT },
+    ...Object.fromEntries(['permanentAddressLine1', 'permanentAddressLine2', 'permanentCity', 'permanentDistrict', 'permanentState', 'permanentCountry', 'permanentPincode']
+        .map((x) => [`address.${x}`, { showWhen: PERM }])),
+};
+FIELD_CATALOG.forEach((spec) => { if (COND[spec.key]) Object.assign(spec, COND[spec.key]); });
+
 export const FIELD_MAP = new Map(FIELD_CATALOG.map((x) => [x.key, x]));
+
+// ── Conditional-rule helpers (the employee panel has the same logic) ──────
+const ctlNorm = (v) => (v === undefined || v === null || v === '' ? false : v);
+/** get(key) → effective value of a controlling field */
+export const isActive = (spec, get) => !spec.showWhen || spec.showWhen.is.includes(ctlNorm(get(spec.showWhen.key)));
+export const isRequired = (spec, get) =>
+    isActive(spec, get) && !(spec.optionalWhen && spec.optionalWhen.is.includes(ctlNorm(get(spec.optionalWhen.key))));
+export const controllingKeys = (keys) => {
+    const s = new Set();
+    keys.forEach((k) => { const sp = FIELD_MAP.get(k); if (sp?.showWhen) s.add(sp.showWhen.key); if (sp?.optionalWhen) s.add(sp.optionalWhen.key); });
+    return [...s];
+};
+
+const showIs = (v) => (v === true ? 'Yes' : v === false ? 'No' : v);
+/** Plain-language rule shown to HR in the picker */
+const conditionText = (spec) => {
+    if (spec.showWhen) {
+        const c = FIELD_MAP.get(spec.showWhen.key);
+        return `Mandatory only if "${c?.label}" is ${spec.showWhen.is.map(showIs).join(' / ')}`;
+    }
+    if (spec.optionalWhen) {
+        const c = FIELD_MAP.get(spec.optionalWhen.key);
+        return `Not mandatory if "${c?.label}" is ${spec.optionalWhen.is.map(showIs).join(' / ')}`;
+    }
+    return undefined;
+};
 
 // ── Serialisation for the UI (RegExp → source string) ─────────────────────
 const toPublic = (x) => {
     const { pattern, strip, itemFields, ...rest } = x;
     return {
         ...rest,
+        ...(conditionText(x) ? { conditionText: conditionText(x) } : {}),
         ...(pattern ? { pattern: pattern.source } : {}),
         ...(strip ? { strip: true } : {}),
         ...(itemFields ? { itemFields: itemFields.map(toPublic) } : {}),
@@ -298,19 +369,55 @@ export const validateValue = (spec, raw, { allowBlankOptional = false } = {}) =>
 
 /**
  * Validates the values an employee submitted for a grant.
- * Every granted field is MANDATORY.
- * → { ok:true, values:{key:cleanValue} } | { ok:false, errors:{key:message} }
+ *  • Every APPLICABLE granted field is mandatory.
+ *  • Conditional fields (see COND) follow the employee form: e.g. diploma
+ *    details are mandatory only when "Diploma completed" is Yes; 11th/12th/UG
+ *    may be left blank when a diploma was done.
+ *  • `current` = the employee's stored data; used for controlling fields that
+ *    are not part of this request.
+ * → { ok:true, values, clear:[keys to reset] } | { ok:false, errors:{key:message} }
  */
-export const validateGrantValues = (fields, submitted) => {
+export const validateGrantValues = (fields, submitted, current = {}) => {
     const values = {};
     const errors = {};
+    const clear = [];
+
+    // effective value of a controlling field: submitted (if granted) else stored
+    const eff = {};
+    const get = (k) => {
+        if (k in eff) return eff[k];
+        const spec = FIELD_MAP.get(k);
+        if (fields.includes(k) && spec) {
+            const r = validateValue(spec, submitted?.[k]);
+            eff[k] = r.ok ? r.value : undefined;
+        } else {
+            eff[k] = getByPath(current, k);
+        }
+        return eff[k];
+    };
+
     for (const key of fields) {
         const spec = FIELD_MAP.get(key);
         if (!spec) { errors[key] = 'Field is not editable'; continue; }
+
+        if (!isActive(spec, get)) {
+            // not applicable → not mandatory; reset it when its controller is changing in this request
+            if (fields.includes(spec.showWhen.key)) clear.push(key);
+            continue;
+        }
+
         const sub = submitted?.[key];
-        // an empty list is a valid answer ("no siblings"); every row must be complete
+        const required = isRequired(spec, get);
+        const blank = sub === undefined || sub === null || (typeof sub === 'string' && sub.trim() === '');
+        if (!required && blank) continue;                       // optional & left empty → keep stored value
+
         const r = validateValue(spec, sub);
-        if (r.ok) values[key] = r.value; else errors[key] = r.error;
+        if (!r.ok) { errors[key] = r.error; continue; }
+        if (spec.type === 'list' && spec.minRows && r.value.length < spec.minRows) {
+            errors[key] = `Add at least ${spec.minRows} ${(spec.itemLabel || 'row').toLowerCase()}`;
+            continue;
+        }
+        values[key] = r.value;
     }
-    return Object.keys(errors).length ? { ok: false, errors } : { ok: true, values };
+    return Object.keys(errors).length ? { ok: false, errors } : { ok: true, values, clear };
 };

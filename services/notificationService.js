@@ -412,6 +412,15 @@ class NotificationService {
         return await Notification.getNotificationsForUser(userId, userType, options);
     }
 
+    static async countUserNotifications(userId, userType, options = {}) {
+        const query = await Notification.buildUserQuery(userId, userType, options);
+        return await Notification.countDocuments(query);
+    }
+
+    static async getUserStats(userId, userType) {
+        return await Notification.getUserStats(userId, userType);
+    }
+
     // Get unread count
     static async getUnreadCount(userId, userType) {
         return await Notification.getUnreadCount(userId, userType);
