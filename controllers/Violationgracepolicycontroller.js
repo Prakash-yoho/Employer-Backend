@@ -141,7 +141,7 @@ async function detectNotMarkedDays({ dayRecords, windowStart, windowEnd, employe
 }
 
 
-export async function computeSalaryViolations(opts = {}) {
+async function computeSalaryViolationsUncached(opts = {}) {
   const { cycleOffset, month, year, date, employeeId } = opts;
 
   const [gracePolicy, officeTiming, startDay] = await Promise.all([
@@ -222,17 +222,23 @@ export async function computeSalaryViolations(opts = {}) {
     }
   }
 
-  const logs = await Attendance.find(attFilter).lean();
+  // Only the fields the violation maths needs (attendance docs carry photos/locations/etc.)
+  const logs = await Attendance.find(attFilter)
+    .select("employeeId date clockIn clockOut lateByMinutes earlyByMinutes breaks.breakType breaks.allowedMinutes breaks.overByMinutes breaks.isBreakViolation permissionEntries.allowedMinutes permissionEntries.overByMinutes")
+    .lean();
 
+  // One bulk employee lookup instead of one sequential query per employee
   const empCache = {};
-  const getEmp = async (empId) => {
-    if (empCache[empId] !== undefined) return empCache[empId];
-    const emp = await Employee.findOne({ employeeId: empId })
-      .select("firstName lastName designation department avatar")
-      .lean();
-    empCache[empId] = emp ?? null;
-    return empCache[empId];
-  };
+  {
+    const ids = [...new Set(logs.map((l) => l.employeeId))];
+    if (ids.length) {
+      const emps = await Employee.find({ employeeId: { $in: ids } })
+        .select("employeeId firstName lastName designation department avatar")
+        .lean();
+      for (const e of emps) empCache[e.employeeId] = e;
+    }
+  }
+  const getEmp = async (empId) => empCache[empId] ?? null;
 
   const dayRecords = [];
 
@@ -394,6 +400,32 @@ export async function computeSalaryViolations(opts = {}) {
   };
 }
 
+// ─── Short-lived cache for the heavy full-month scan ──────────────────────────
+// Payroll screens refresh after every action; the violation scan does not change
+// with payroll actions (skips / manual days / release are applied on top of it),
+// so we reuse it for a short time. Concurrent calls share one in-flight scan.
+const VIOLATION_CACHE_TTL_MS = 60 * 1000;
+const _violationCache = new Map(); // key -> { at, promise }
+
+export function invalidateViolationCache() {
+  _violationCache.clear();
+}
+
+export async function computeSalaryViolations(opts = {}) {
+  const { month, employeeId, noCache } = opts;
+  // Cache only the full-month, all-employee scan; single-employee / date scans stay live.
+  if (!month || employeeId || opts.date || opts.year || noCache) {
+    return computeSalaryViolationsUncached(opts);
+  }
+  const key = `${month}`;
+  const hit = _violationCache.get(key);
+  if (hit && Date.now() - hit.at < VIOLATION_CACHE_TTL_MS) return hit.promise;
+  const promise = computeSalaryViolationsUncached(opts);
+  _violationCache.set(key, { at: Date.now(), promise });
+  promise.catch(() => _violationCache.delete(key));
+  return promise;
+}
+
 // ─── GET /api/violation-grace-policy ─────────────────────────────────────────
 export const getViolationGracePolicy = async (req, res) => {
   try {
@@ -421,6 +453,7 @@ export const getViolationGracePolicy = async (req, res) => {
 // ─── PUT /api/violation-grace-policy ─────────────────────────────────────────
 // Body: { loginGraceMinutes, logoutGraceMinutes, breakGrace: { MORNING, LUNCH, EVENING } }
 export const updateViolationGracePolicy = async (req, res) => {
+  invalidateViolationCache();
   try {
     const { loginGraceMinutes, logoutGraceMinutes, permissionGraceMinutes, breakGrace, violationDayCost, notMarkedDeductionDays } = req.body;
     const updatedBy = req.user?.employeeId ?? null;

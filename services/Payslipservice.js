@@ -119,23 +119,31 @@ export const generatePayslip = ({ employee, month }) => {
         ["PERFORMANCE BONUS",      pe.performance],
         ["SPECIAL ALLOWANCE",      pe.special],
       ];
-      const dedRows = [
-        ["PF CONTRIBUTION BY EMPLOYEE", pay.deductions.pfEmployee],
-        ["PF CONTRIBUTION BY EMPLOYER", pay.deductions.pfEmployer],
-        ["GRATUITY",                    pay.deductions.gratuity],
-        ["", null], ["", null], ["", null], ["", null],
-      ];
+      // PF rows are left out for "without PF" slips; HR-typed manual deductions follow.
+      const dedRows = [];
+      if (!pay.noPf) {
+        dedRows.push(
+          ["PF CONTRIBUTION BY EMPLOYEE", pay.deductions.pfEmployee],
+          ["PF CONTRIBUTION BY EMPLOYER", pay.deductions.pfEmployer],
+          ["GRATUITY",                    pay.deductions.gratuity],
+        );
+      }
+      for (const d of pay.manualDeductions || []) {
+        dedRows.push([String(d.label || "").toUpperCase(), d.amount]);
+      }
 
       let bodyY = tY + headH;
       const lineH = 19;
-      const nRows = earnRows.length;
+      const nRows = Math.max(earnRows.length, dedRows.length);
       doc.font("Helvetica").fontSize(9).fillColor("#000");
       for (let i = 0; i < nRows; i++) {
         const ry = bodyY + i * lineH;
-        doc.text(earnRows[i][0], c1 + 8, ry + 5, { width: c2 - c1 - 12 });
-        doc.text(fmt2(earnRows[i][1]), c2 + 8, ry + 5, { width: c3 - c2 - 12 });
-        if (dedRows[i][0]) {
-          doc.text(dedRows[i][0], c3 + 8, ry + 5, { width: c4 - c3 - 12 });
+        if (earnRows[i]) {
+          doc.text(earnRows[i][0], c1 + 8, ry + 5, { width: c2 - c1 - 12 });
+          doc.text(fmt2(earnRows[i][1]), c2 + 8, ry + 5, { width: c3 - c2 - 12 });
+        }
+        if (dedRows[i] && dedRows[i][0]) {
+          doc.text(dedRows[i][0], c3 + 8, ry + 5, { width: c4 - c3 - 12, height: lineH - 6, ellipsis: true });
           doc.text(fmt2(dedRows[i][1]), c4 + 8, ry + 5, { width: R - c4 - 12 });
         }
       }

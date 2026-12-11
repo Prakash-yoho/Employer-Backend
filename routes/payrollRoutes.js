@@ -24,6 +24,7 @@ import {
   getMonthPayslipHistory,
   downloadHistoricalPayslip,
   downloadHistoricalViolationReport,
+  generateDirectPayslip,
 } from "../controllers/Payrollcontroller.js";
 
 const router = express.Router();
@@ -44,6 +45,7 @@ router.delete("/payroll/manual-violation", authenticate, authorize(["EMPLOYER_HR
 router.post("/payroll/manual-violation/remove", authenticate, authorize(["EMPLOYER_HR", "EMPLOYER_ADMIN"]), removeManualViolation);
 
 // ── Reports (HR/Admin) ──
+router.post("/payroll/direct-slip", authenticate, authorize(["EMPLOYER_HR", "EMPLOYER_ADMIN"]), generateDirectPayslip);
 router.get("/payroll/report-employees", authenticate, authorize(["EMPLOYER_HR", "EMPLOYER_ADMIN"]), getReportEmployees);
 router.post("/payroll/report", authenticate, authorize(["EMPLOYER_HR", "EMPLOYER_ADMIN"]), generatePayrollReport);
 
