@@ -7,6 +7,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import crypto from 'crypto';
 import ExcelJS from 'exceljs';
 import { idCardReportQuerySchema } from '../validations/identityCardValidation.js';
+import { ID_CARD_W, ID_CARD_H, registerCardFonts, drawCardFront, drawCardBack } from '../utils/idCardPdf.js';
 
 
 import PDFDocument from 'pdfkit';
@@ -682,30 +683,20 @@ export const exportIdCardsPdf = async (req, res) => {
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `attachment; filename="ID_Cards_Print_${Date.now()}.pdf"`);
 
-        const doc = new PDFDocument({ size: [CARD_W, CARD_H], margin: 0, autoFirstPage: false });
+        const doc = new PDFDocument({ size: [ID_CARD_W, ID_CARD_H], margin: 0, autoFirstPage: false });
         doc.pipe(res);
 
-        // ── Fonts — embed NotoSans so the PDF matches the web app's typography ──
-        const FONT_REGULAR_PATH = path.join(__dirname, '../public/fonts/NotoSans-Regular.ttf');
-        const FONT_BOLD_PATH = path.join(__dirname, '../public/fonts/NotoSans-Bold.ttf');
-        const fontsAvailable = fs.existsSync(FONT_REGULAR_PATH) && fs.existsSync(FONT_BOLD_PATH);
-
-        if (fontsAvailable) {
-            doc.registerFont('Body', FONT_REGULAR_PATH);
-            doc.registerFont('Body-Bold', FONT_BOLD_PATH);
-        }
-        const FONT_REGULAR = fontsAvailable ? 'Body' : 'Helvetica';
-        const FONT_BOLD = fontsAvailable ? 'Body-Bold' : 'Helvetica-Bold';
-
-        const logoPath = path.join(__dirname, '../public/companylogo.png');
-        const logoExists = fs.existsSync(logoPath);
-        const verifyBase = process.env.ID_VERIFY_BASE_URL || '';
+        // Official KIAQ card artwork (Poppins + approved background) — see utils/idCardPdf.js
+        const fonts = registerCardFonts(doc);
+        // Every printed card's QR opens the company website
+        const qrUrl = process.env.ID_CARD_QR_URL || 'https://kiaq.in';
+        const sharedQrBuffer = await QRCode.toBuffer(qrUrl, { type: 'png', width: 300, margin: 0, errorCorrectionLevel: 'M' });
 
         const skipped = [];
 
         for (const row of printable) {
             const employee = await Employee.findById(row._id)
-                .select('firstName lastName employeeId doj bloodGroup officialEmail personalMobile idCard');
+                .select('firstName lastName employeeId doj dateOfBirth bloodGroup idCard');
             const document = await Document.findOne({ employee: row._id }).select('passportPhoto');
 
             let photoBuffer = null;
@@ -716,120 +707,8 @@ export const exportIdCardsPdf = async (req, res) => {
                 skipped.push(employee.employeeId);
             }
 
-            let qrBuffer = null;
-            if (employee.idCard?.verificationToken) {
-                qrBuffer = await QRCode.toBuffer(
-                    `${verifyBase}/${employee.idCard.verificationToken}`,
-                    { type: 'png', width: 300, margin: 1 }
-                );
-            }
-
-            // ── FRONT ──────────────────────────────────────────────
-            doc.addPage({ size: [CARD_W, CARD_H], margin: 0 });
-
-            if (logoExists) {
-                doc.image(logoPath, CARD_W / 2 - 20, 8, { width: 40 });
-            } else {
-                doc.fontSize(8).fillColor(PDF_NAVY).font(FONT_BOLD)
-                    .text('KIAQ TECHNOLOGIES', 0, 14, { width: CARD_W, align: 'center' });
-            }
-            drawWaveBand(doc, 0, 30, CARD_W, 8);
-
-            const photoSize = 95;
-            const photoX = (CARD_W - photoSize) / 2;
-            const photoY = 46;
-            doc.save();
-            doc.roundedRect(photoX, photoY, photoSize, photoSize, 6).clip();
-            if (photoBuffer) {
-                doc.image(photoBuffer, photoX, photoY, {
-                    width: photoSize,
-                    height: photoSize,
-                    cover: [photoSize, photoSize],
-                    align: 'center',
-                    valign: 'center',
-                });
-            } else {
-                doc.rect(photoX, photoY, photoSize, photoSize).fill('#f0f0f0');
-            }
-            doc.restore();
-            doc.roundedRect(photoX, photoY, photoSize, photoSize, 6).lineWidth(0.5).stroke('#e0e0e0');
-
-            doc.fontSize(10).fillColor('#111827').font(FONT_BOLD)
-                .text(`${employee.firstName} ${employee.lastName}`.toUpperCase(), 6, photoY + photoSize + 8, { width: CARD_W - 12, align: 'center' });
-
-            const lineHeightSmall = doc.font(FONT_REGULAR).fontSize(6).currentLineHeight();
-
-            const emailText = employee.officialEmail || PRINT_COMPANY_EMAIL;
-            const emailWidth = doc.widthOfString(emailText);
-            const emailTextY = photoY + photoSize + 21;
-            const emailIconSize = 6;
-            const emailIconX = (CARD_W - emailWidth) / 2 - emailIconSize - 3;
-            const emailIconY = emailTextY + (lineHeightSmall - emailIconSize) / 2;
-            drawIcon(doc, 'mail', emailIconX, emailIconY, emailIconSize, PDF_RED);
-            doc.fillColor('#4b5563')
-                .text(emailText, 6, emailTextY, { width: CARD_W - 12, align: 'center' });
-
-            const websiteWidth = doc.widthOfString(PRINT_COMPANY_WEBSITE);
-            const websiteTextY = photoY + photoSize + 31;
-            const websiteIconX = (CARD_W - websiteWidth) / 2 - emailIconSize - 3;
-            const websiteIconY = websiteTextY + (lineHeightSmall - emailIconSize) / 2;
-            drawIcon(doc, 'globe', websiteIconX, websiteIconY, emailIconSize, PDF_RED);
-            doc.text(PRINT_COMPANY_WEBSITE, 6, websiteTextY, { width: CARD_W - 12, align: 'center' });
-
-            drawWaveBand(doc, 0, CARD_H - 38, CARD_W, 8, true);
-            doc.fontSize(5).fillColor('#9ca3af').font(FONT_REGULAR)
-                .text(employee.idCard?.idCardNumber || '-', 0, CARD_H - 12, { width: CARD_W, align: 'center' });
-
-            // ── BACK ───────────────────────────────────────────────
-            doc.addPage({ size: [CARD_W, CARD_H], margin: 0 });
-            drawWaveBand(doc, 0, 0, CARD_W, 8);
-
-            let cursorY = 16;
-            const backLineHeight7 = doc.font(FONT_REGULAR).fontSize(7).currentLineHeight();
-            const fieldRow = (iconType, value) => {
-                const iconSize = 7;
-                const iconY = cursorY + (backLineHeight7 - iconSize) / 2;
-                drawIcon(doc, iconType, 10, iconY, iconSize, PDF_RED);
-                doc.fontSize(7).fillColor('#374151').font(FONT_REGULAR)
-                    .text(value || '-', 24, cursorY, { width: CARD_W - 34 });
-                doc.moveTo(10, cursorY + 12).lineTo(CARD_W - 10, cursorY + 12).lineWidth(0.5).strokeColor('#e5e7eb').stroke();
-                cursorY += 16;
-            };
-            fieldRow('id', employee.employeeId);
-            fieldRow('calendar', employee.doj ? dayjs(employee.doj).format('DD/MM/YYYY') : null);
-            fieldRow('drop', employee.bloodGroup);
-
-            cursorY += 4;
-            doc.rect(10, cursorY, CARD_W - 20, 14).fill(PDF_NAVY);
-            doc.fontSize(6).fillColor('#ffffff').font(FONT_BOLD)
-                .text(`EMERGENCY: ${employee.personalMobile || PRINT_COMPANY_EMERGENCY_NO}`, 10, cursorY + 4, { width: CARD_W - 20, align: 'center' });
-            cursorY += 22;
-
-            const backLineHeight6 = doc.font(FONT_REGULAR).fontSize(6).currentLineHeight();
-            const contactIconSize = 6;
-            const contactIconY = () => cursorY + (backLineHeight6 - contactIconSize) / 2;
-
-            drawIcon(doc, 'mail', 10, contactIconY(), contactIconSize, PDF_RED);
-            doc.fontSize(6).fillColor('#4b5563').font(FONT_REGULAR)
-                .text(PRINT_COMPANY_EMAIL, 22, cursorY, { width: CARD_W - 32 });
-            cursorY += 9;
-
-            drawIcon(doc, 'globe', 10, contactIconY(), contactIconSize, PDF_RED);
-            doc.text(PRINT_COMPANY_WEBSITE, 22, cursorY, { width: CARD_W - 32 });
-            cursorY += 9;
-
-            drawIcon(doc, 'pin', 10, contactIconY(), contactIconSize, PDF_RED);
-            doc.fontSize(5.5).text(PRINT_COMPANY_ADDRESS.join('\n'), 22, cursorY, { width: CARD_W - 32 });
-            cursorY += 28;
-
-            if (qrBuffer) {
-                const qrSize = 46;
-                doc.image(qrBuffer, (CARD_W - qrSize) / 2, cursorY, { width: qrSize, height: qrSize });
-                doc.fontSize(5).fillColor('#9ca3af').font(FONT_REGULAR)
-                    .text('Scan to verify', 0, cursorY + qrSize + 3, { width: CARD_W, align: 'center' });
-            }
-
-            drawWaveBand(doc, 0, CARD_H - 8, CARD_W, 8, true);
+            drawCardFront(doc, fonts, { employee, photoBuffer });
+            drawCardBack(doc, fonts, { employee, qrBuffer: sharedQrBuffer });
         }
 
         doc.end();
