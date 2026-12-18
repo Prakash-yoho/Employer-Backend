@@ -2,7 +2,7 @@ import express from 'express';
 import { authenticate, authenticateEmployee, authorize } from '../middleware/authMiddleware.js';
 import {
     getEditableFields, getEmployeeOptions, createDataUpdateAccess, getBatches, getBatchDetail,
-    cancelDataUpdateAccess, getMyDataUpdates, submitMyDataUpdate,
+    cancelDataUpdateAccess, exportDataUpdates, getMyDataUpdates, submitMyDataUpdate,
 } from '../controllers/dataUpdateController.js';
 
 const router = express.Router();
@@ -15,6 +15,7 @@ router.post('/me/:grantId/submit', authenticateEmployee, submitMyDataUpdate);
 // ── HR / Admin ────────────────────────────────────────────────────────────
 router.get('/fields', ...hr, getEditableFields);
 router.get('/employees', ...hr, getEmployeeOptions);
+router.get('/export', ...hr, exportDataUpdates);
 router.get('/batches', ...hr, getBatches);
 router.get('/batches/:batchId', ...hr, getBatchDetail);
 router.patch('/batches/:batchId/cancel', ...hr, cancelDataUpdateAccess);

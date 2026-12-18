@@ -399,7 +399,9 @@ export const getMyDocuments = async (req, res) => {
     }
 };
 
-// Get all documents (HR/Admin only)
+const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Get all documents (HR/Admin only) - paginated + server-side search
 export const getAllDocuments = async (req, res) => {
     try {
         // Check if user has permission
@@ -420,37 +422,54 @@ export const getAllDocuments = async (req, res) => {
             });
         }
 
-        const { overallStatus, employeeId, sortBy, sortOrder } = value;
-        // const skip = (page - 1) * limit;
+        const { overallStatus, employeeId, search, sortBy, sortOrder, page, limit } = value;
+        const skip = (page - 1) * limit;
 
         // Build filter
         const filter = {};
         if (overallStatus) filter.overallStatus = overallStatus;
-        if (employeeId) filter.employeeId = { $regex: employeeId, $options: 'i' };
+        if (employeeId) filter.employeeId = { $regex: escapeRegex(employeeId), $options: 'i' };
 
-        // Build sort
-        const sort = {};
-        sort[sortBy] = sortOrder === 'desc' ? -1 : 1;
+        // Server-side search across ALL employees (name / email / employee ID).
+        // Every word must match one of the fields, so "john sm" finds "John Smith".
+        if (search) {
+            const parts = search.split(/\s+/).filter(Boolean).slice(0, 5).map(escapeRegex);
+            const matched = await Employee.find({
+                $and: parts.map((p) => ({
+                    $or: [
+                        { firstName: { $regex: p, $options: 'i' } },
+                        { lastName: { $regex: p, $options: 'i' } },
+                        { officialEmail: { $regex: p, $options: 'i' } },
+                        { employeeId: { $regex: p, $options: 'i' } },
+                    ],
+                })),
+            }).select('_id').limit(2000).lean();
+            filter.employee = { $in: matched.map((m) => m._id) };
+        }
 
-        // Execute query
-        const [documents, total] = await Promise.all([
+        // Build sort (_id keeps page boundaries stable)
+        const sort = { [sortBy]: sortOrder === 'desc' ? -1 : 1, _id: 1 };
+
+        // Only the fields the employee list needs - not every document's file metadata
+        const [documents, total, grouped] = await Promise.all([
             Document.find(filter)
-                .populate('employee')
-                .populate('lastVerifiedBy', 'firstName lastName email role')
-                .sort(sort),
-            // .skip(skip)
-            // .limit(limit),
-            Document.countDocuments(filter)
+                .select('employee employeeId overallStatus verificationProgress createdAt updatedAt')
+                .populate('employee', 'firstName lastName officialEmail employeeId')
+                .sort(sort)
+                .skip(skip)
+                .limit(limit)
+                .lean(),
+            Document.countDocuments(filter),
+            Document.aggregate([{ $group: { _id: '$overallStatus', n: { $sum: 1 } } }]),
         ]);
 
-        // const totalPages = Math.ceil(total / limit);
-
-        // Calculate overall statistics
+        const totalPages = Math.max(1, Math.ceil(total / limit));
+        const by = Object.fromEntries(grouped.map((g) => [g._id, g.n]));
         const stats = {
-            totalDocuments: total,
-            pending: await Document.countDocuments({ overallStatus: 'pending' }),
-            inProgress: await Document.countDocuments({ overallStatus: 'in_progress' }),
-            completed: await Document.countDocuments({ overallStatus: 'completed' })
+            totalDocuments: grouped.reduce((s, g) => s + g.n, 0),
+            pending: by.pending || 0,
+            inProgress: by.in_progress || 0,
+            completed: by.completed || 0,
         };
 
         return res.status(200).json({
@@ -458,16 +477,16 @@ export const getAllDocuments = async (req, res) => {
             message: 'Documents retrieved successfully',
             data: {
                 documents,
-                // pagination: {
-                //     currentPage: page,
-                //     totalPages,
-                //     totalItems: total,
-                //     itemsPerPage: limit,
-                //     hasNextPage: page < totalPages,
-                //     hasPrevPage: page > 1
-                // },
-                stats
-            }
+                pagination: {
+                    currentPage: page,
+                    totalPages,
+                    totalItems: total,
+                    itemsPerPage: limit,
+                    hasNextPage: page < totalPages,
+                    hasPrevPage: page > 1,
+                },
+                stats,
+            },
         });
     } catch (error) {
         console.error('Get all documents error:', error);

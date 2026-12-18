@@ -67,4 +67,8 @@ const attendanceSchema = new Schema(
   { timestamps: true }
 );
 
+// Payroll / violation scans filter by date range (+ employee) — without these every load is a full collection scan
+attendanceSchema.index({ date: 1, employeeId: 1 });
+attendanceSchema.index({ employeeId: 1, date: -1 });
+
 export default mongoose.model("Attendance", attendanceSchema);

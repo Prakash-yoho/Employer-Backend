@@ -146,6 +146,7 @@ notificationSchema.index({ recipientType: 1, status: 1 });
 notificationSchema.index({ type: 1, createdAt: -1 });
 notificationSchema.index({ status: 1 });
 notificationSchema.index({ createdAt: -1 });
+notificationSchema.index({ recipientType: 1, recipientId: 1, status: -1, updatedAt: -1 });
 notificationSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 // Virtual for notification age
@@ -248,33 +249,78 @@ notificationSchema.statics.createNotification = async function (data) {
 
 //     return results;
 // };
-notificationSchema.statics.getNotificationsForUser = async function (userId, userType, options = {}) {
-    const { limit = 50, skip = 0, status = null, type = null, read = null } = options;
+const toObjectId = (userId) => {
+    if (typeof userId === 'string') return new mongoose.Types.ObjectId(userId);
+    if (userId && userId._id) return userId._id;
+    return userId;
+};
+const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-    // Ensure userId is ObjectId
-    let userIdObj;
-    if (typeof userId === 'string') {
-        userIdObj = new mongoose.Types.ObjectId(userId);
-    } else if (userId && userId._id) {
-        userIdObj = userId._id;
-    } else {
-        userIdObj = userId;
-    }
-
-    // Build query
-    const query = {
+// Shared filter for list / count / stats. Search matches title, description and sender name.
+notificationSchema.statics.buildUserQuery = async function (userId, userType, options = {}) {
+    const { status = null, type = null, read = null, search = '' } = options;
+    const and = [{
         $or: [
-            { recipientType: userType, recipientId: userIdObj },
-            { recipientType: 'ALL' }
-        ]
-    };
-    if (status) query.status = status;
-    if (type) query.type = type;
-    if (read !== null) query.status = read ? 'read' : 'unread';
+            { recipientType: userType, recipientId: toObjectId(userId) },
+            { recipientType: 'ALL' },
+        ],
+    }];
+    if (status) and.push({ status });
+    if (type) and.push({ type });
+    if (read !== null && read !== undefined) and.push({ status: read ? 'read' : 'unread' });
+
+    const term = String(search || '').trim();
+    if (term) {
+        const parts = term.split(/\s+/).filter(Boolean).slice(0, 5).map(escRe);
+        const nameMatch = (p) => ({ $or: [
+            { firstName: { $regex: p, $options: 'i' } },
+            { lastName: { $regex: p, $options: 'i' } },
+        ] });
+        const [emps, users] = await Promise.all([
+            mongoose.model('Employee').find({ $and: parts.map(nameMatch) }).select('_id').limit(500).lean(),
+            mongoose.model('EmployerUser').find({ $and: parts.map(nameMatch) }).select('_id').limit(500).lean(),
+        ]);
+        const senderIds = [...emps, ...users].map((s) => s._id);
+        const whole = escRe(term);
+        and.push({
+            $or: [
+                { title: { $regex: whole, $options: 'i' } },
+                { description: { $regex: whole, $options: 'i' } },
+                ...(senderIds.length ? [{ senderId: { $in: senderIds } }] : []),
+            ],
+        });
+    }
+    return { $and: and };
+};
+
+// Total / unread / read / today for the user (independent of the search + status filter)
+notificationSchema.statics.getUserStats = async function (userId, userType) {
+    const base = await this.buildUserQuery(userId, userType);
+    const ist = new Date(Date.now() + 5.5 * 3600 * 1000);
+    const startOfToday = new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()) - 5.5 * 3600 * 1000);
+    const [row] = await this.aggregate([
+        { $match: base },
+        { $group: {
+            _id: null,
+            total: { $sum: 1 },
+            unread: { $sum: { $cond: [{ $eq: ['$status', 'unread'] }, 1, 0] } },
+            today: { $sum: { $cond: [{ $gte: ['$updatedAt', startOfToday] }, 1, 0] } },
+        } },
+    ]);
+    const total = row?.total || 0, unread = row?.unread || 0;
+    return { total, unread, read: total - unread, today: row?.today || 0 };
+};
+
+notificationSchema.statics.getNotificationsForUser = async function (userId, userType, options = {}) {
+    const { limit = 50, skip = 0, unreadFirst = false } = options;
+    const query = await this.buildUserQuery(userId, userType, options);
+    const sort = unreadFirst
+        ? { status: -1, updatedAt: -1, _id: -1 }          // 'unread' > 'read' alphabetically
+        : { createdAt: -1, priority: -1, _id: -1 };
 
     // Fetch notifications as plain objects (with basic populations)
     const notifications = await this.find(query)
-        .sort({ createdAt: -1, priority: -1 })
+        .sort(sort)
         .skip(skip)
         .limit(limit)
         .populate({ path: 'recipientId', select: 'firstName lastName email' })

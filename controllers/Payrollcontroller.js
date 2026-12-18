@@ -8,6 +8,7 @@ import { getDisplayName } from "../utils/displayName.js";
 import { calculateSalaryFromCTC, computeWorkedDaysAndPay } from "../utils/Salarycalc.js";
 import { generatePayslip } from "../services/Payslipservice.js";
 import { generateSalaryViolationReport } from "../services/Salaryviolationreportservice.js";
+import Joi from "joi";
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc.js";
 dayjs.extend(utc);
@@ -173,15 +174,18 @@ async function getEligibleEmployeeIds(month) {
  * Returns { month, window, employees: [...] } where each employee has
  * salary breakdown, violation list, lop, worked days, net — with skips applied.
  */
-async function buildPayroll(month, { employeeId, skipSnapshot = false } = {}) {
+async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache = false } = {}) {
   // Resolve cycle window from the violations engine (it knows the salary cycle).
   // We pass month=YYYY-MM so the window is that calendar month's cycle.
-  const v = await computeSalaryViolations({ month, employeeId });
+  const v = await computeSalaryViolations({ month, employeeId, noCache });
 
   const windowStart = v.windowInfo?.startDate ?? `${month}-01`;
   const windowEnd = v.windowInfo?.endDate ?? dayjs.utc(`${month}-01`).endOf("month").format("YYYY-MM-DD");
 
-  const release = await getRelease(month);
+  // Read-only + without the (ever-growing) activity log; create the month doc only if missing
+  const release =
+    (await PayrollRelease.findOne({ month }).select("-activityLog").lean()) ??
+    (await getRelease(month));
   const skipMap = {};
   for (const s of (release.skipped ?? [])) {
     skipMap[s.employeeId] = new Set(s.violationIds ?? []);
@@ -381,9 +385,12 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false } = {}) {
   // still come from PayrollRelease so revert/publish work normally.
   // skipSnapshot=true returns purely LIVE data (used when creating a snapshot).
   if (!skipSnapshot) {
-    const snapQuery = { month, isCurrent: true };
-    if (employeeId) snapQuery.employeeId = employeeId;
-    const snapshots = await PayslipHistory.find(snapQuery).lean();
+    // Only released employees can be frozen — don't pull snapshots for everyone
+    const releasedIds = result.filter((r) => r.released).map((r) => r.employeeId);
+    const snapQuery = { month, isCurrent: true, employeeId: { $in: releasedIds } };
+    const snapshots = releasedIds.length
+      ? await PayslipHistory.find(snapQuery).select("employeeId version snapshot").lean()
+      : [];
     const snapMap = {};
     for (const s of snapshots) snapMap[s.employeeId] = s;
 
@@ -422,7 +429,7 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false } = {}) {
 export const getPayroll = async (req, res) => {
   try {
     const month = req.query.month || dayjs.utc().format("YYYY-MM");
-    const data = await buildPayroll(month);
+    const data = await buildPayroll(month, { noCache: req.query.refresh === "1" || req.query.refresh === "true" });
     return res.status(200).json({ success: true, ...data });
   } catch (err) {
     console.error("getPayroll Error:", err);
@@ -1392,6 +1399,89 @@ export const downloadHistoricalViolationReport = async (req, res) => {
     return res.send(pdfBuffer);
   } catch (err) {
     console.error("downloadHistoricalViolationReport Error:", err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─── POST /api/payslips/payroll/direct-slip ───────────────────────────────────
+// HR/Admin — generate a payslip PDF straight from typed-in details (nothing is
+// read from or saved to the employee / payroll records).
+//   ?preview=1  → returns the computed figures as JSON instead of the PDF
+const directSlipSchema = Joi.object({
+  month: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])$/).required().messages({ "string.pattern.base": "Month must be YYYY-MM" }),
+  employeeId: Joi.string().trim().max(30).required(),
+  name: Joi.string().trim().max(100).required(),
+  designation: Joi.string().trim().max(100).allow("").default(""),
+  department: Joi.string().trim().max(100).allow("").default(""),
+  location: Joi.string().trim().max(100).allow("").default("Chennai"),
+  joiningDate: Joi.string().trim().max(20).allow("").default(""),
+  bankName: Joi.string().trim().max(100).allow("").default(""),
+  accountNumber: Joi.string().trim().max(30).allow("").default(""),
+  pan: Joi.string().trim().uppercase().max(15).allow("").default(""),
+  uanNo: Joi.string().trim().max(20).allow("").default(""),
+  annualCtc: Joi.number().positive().max(1e9).required(),
+  lopDays: Joi.number().min(0).max(STANDARD_DAYS).default(0),
+  noPf: Joi.boolean().default(false),
+  deductions: Joi.array().items(Joi.object({
+    label: Joi.string().trim().max(30).required(),
+    amount: Joi.number().positive().max(1e9).required(),
+  })).max(8).default([]),
+}).options({ stripUnknown: true });
+
+export const generateDirectPayslip = async (req, res) => {
+  try {
+    const { error, value } = directSlipSchema.validate(req.body || {}, { abortEarly: false });
+    if (error) {
+      return res.status(400).json({ success: false, message: error.details.map((d) => d.message.replace(/"/g, "")).join(", ") });
+    }
+    const { month, annualCtc, lopDays, noPf, deductions: manual, ...meta } = value;
+    const r2 = (n) => Math.round(n * 100) / 100;
+
+    const ctcMonthly = annualCtc / 12;
+    const breakdown = calculateSalaryFromCTC(ctcMonthly);
+    if (noPf) {
+      // No PF / gratuity carve-out: earnings add up to the full monthly CTC
+      // (special allowance absorbs the amount that would have gone to PF + gratuity).
+      const others = breakdown.basic + breakdown.hra + breakdown.conveyance + breakdown.medical + breakdown.lta + breakdown.performance;
+      breakdown.special = r2(ctcMonthly - others);
+      breakdown.totalEarnings = r2(ctcMonthly);
+    }
+    const pay = computeWorkedDaysAndPay({ breakdown, lopDays, standardDays: STANDARD_DAYS });
+    if (noPf) {
+      pay.deductions = { pfEmployee: 0, pfEmployer: 0, gratuity: 0 };
+      pay.totalDeduction = 0;
+      pay.proratedTotalEarnings = pay.netSalary; // earnings sum, before manual deductions
+    }
+    const manualTotal = r2(manual.reduce((s, d) => s + d.amount, 0));
+    if (manualTotal > pay.netSalary) {
+      return res.status(400).json({ success: false, message: `Manual deductions (${manualTotal}) exceed the net salary (${pay.netSalary})` });
+    }
+    pay.noPf = noPf;
+    pay.manualDeductions = manual;
+    pay.manualDeductionTotal = manualTotal;
+    pay.netSalary = r2(pay.netSalary - manualTotal);
+    pay.totalDeduction = r2(pay.totalDeduction + manualTotal);
+
+    const employee = {
+      ...meta,
+      ctcMonthly: Math.round(ctcMonthly * 100) / 100,
+      breakdown,
+      pay,
+    };
+
+    if (req.query.preview === "1" || req.query.preview === "true") {
+      return res.status(200).json({ success: true, month, employee });
+    }
+
+    const pdfBuffer = await generatePayslip({ employee, month });
+    const safeName = meta.name.replace(/[^A-Za-z0-9]+/g, "_");
+    const fileName = `${safeName}_${meta.employeeId.replace(/[^A-Za-z0-9_-]/g, "")}_${month}_payslip.pdf`;
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.setHeader("Content-Length", pdfBuffer.length);
+    return res.send(pdfBuffer);
+  } catch (err) {
+    console.error("generateDirectPayslip Error:", err);
     return res.status(500).json({ success: false, message: err.message });
   }
 };

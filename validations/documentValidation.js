@@ -98,6 +98,7 @@ export const getDocumentsQuerySchema = Joi.object({
     limit: Joi.number().integer().min(1).max(100).default(10),
     overallStatus: Joi.string().valid('pending', 'in_progress', 'completed'),
     employeeId: Joi.string().trim(),
+    search: Joi.string().trim().allow('').max(100),
     sortBy: Joi.string().valid('createdAt', 'updatedAt', 'overallStatus').default('createdAt'),
     sortOrder: Joi.string().valid('asc', 'desc').default('desc')
 });

@@ -4,7 +4,12 @@ import NotificationService from '../services/notificationService.js';
 // Get notifications for current user
 export const getMyNotifications = async (req, res) => {
     try {
-        const { limit = 20, skip = 0, status, type } = req.query;
+        const { status, type, search } = req.query;
+        // page (1-based) wins over legacy skip; legacy callers (no page) keep their old larger limits
+        const page = req.query.page ? Math.max(1, parseInt(req.query.page) || 1) : null;
+        const limit = Math.min(page ? 100 : 1000, Math.max(1, parseInt(req.query.limit) || 20));
+        const skip = page ? (page - 1) * limit : Math.max(0, parseInt(req.query.skip) || 0);
+        const unreadFirst = req.query.unreadFirst === 'true' || req.query.unreadFirst === '1';
         const user = req.user;
 
         let userType;
@@ -16,21 +21,25 @@ export const getMyNotifications = async (req, res) => {
             userType = 'EMPLOYEE';
         }
 
-        const notifications = await NotificationService.getUserNotifications(
-            user._id,
-            userType,
-            {
-                limit: parseInt(limit),
-                skip: parseInt(skip),
-                status,
-                type
-            }
-        );
+        const opts = { status, type, search };
+        const [notifications, filteredTotal, stats] = await Promise.all([
+            NotificationService.getUserNotifications(user._id, userType, { ...opts, limit, skip, unreadFirst }),
+            NotificationService.countUserNotifications(user._id, userType, opts),
+            NotificationService.getUserStats(user._id, userType),
+        ]);
 
+        const totalPages = Math.max(1, Math.ceil(filteredTotal / limit));
         res.json({
             success: true,
             count: notifications.length,
-            notifications
+            notifications,
+            stats,
+            pagination: {
+                page: page || Math.floor(skip / limit) + 1,
+                limit,
+                total: filteredTotal,
+                totalPages,
+            },
         });
     } catch (error) {
         console.error('Error getting notifications:', error);
