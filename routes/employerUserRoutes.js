@@ -1,7 +1,7 @@
 import express from 'express';
 import { authenticate } from '../middleware/authMiddleware.js';
 import { authorize } from '../middleware/authMiddleware.js';
-import { createAdminEmployerUser, createEmployerUser, employerAdminLogin, employerUserLogin, employerUserLogout, getAllEmployerUsers, getEmployerUserById, getMyProfile, hardDeleteEmployerUser, projectManagerLogin, reactivateEmployerUser, softDeleteEmployerUser, updateEmployerUser, updateMyProfile } from '../controllers/employerUserController.js';
+import { createAdminEmployerUser, createEmployerUser, employerAdminLogin, employerUserLogin, employerUserLogout, getAllEmployerUsers, getEmployerUserById, getMyProfile, hardDeleteEmployerUser, projectManagerLogin, reactivateEmployerUser, softDeleteEmployerUser, updateEmployerUser, updateMyProfile, listHrPageAccess, updateHrPageAccess, getMyPageAccess } from '../controllers/employerUserController.js';
 
 const router = express.Router();
 // Public route to initialize admin user
@@ -23,6 +23,11 @@ router.get('/', getAllEmployerUsers);
 router.get('/:id', getEmployerUserById);
 router.get('/profile/me', getMyProfile);
 router.put('/profile/me', updateMyProfile);
+
+// Page access (Admin decides which tabs each HR can open)
+router.get('/access/me', getMyPageAccess);
+router.get('/access/users', authorize(['EMPLOYER_ADMIN']), listHrPageAccess);
+router.put('/access/users/:id', authorize(['EMPLOYER_ADMIN']), updateHrPageAccess);
 
 // Admin-only management routes
 router.post('/', authorize(['EMPLOYER_ADMIN']), createEmployerUser);

@@ -101,6 +101,11 @@ const quote = (s) => (s ? `“${String(s).slice(0, 160)}”` : '');
 add('POST', '/api/employer/employer/login', { module: 'Authentication', action: 'LOGIN', title: 'Logged in' });
 add('POST', '/api/employer/projectmanager/login', { module: 'Authentication', action: 'LOGIN', title: 'Logged in' });
 add('POST', '/api/employer/logout', { module: 'Authentication', action: 'LOGOUT', title: 'Logged out' });
+add('PUT', '/api/employer/access/users/:id', {
+    module: 'Staff Users', action: 'UPDATE',
+    title: (c) => (c.body?.restricted === true ? 'Updated HR page access' : 'Restored full HR page access'),
+    entity: 'EmployerUser',
+});
 add('PUT', '/api/employer/profile/me', { module: 'My Profile', action: 'UPDATE', title: 'Updated own profile', entity: 'EmployerUser' });
 
 // ── Staff users (HR / IT / Project Manager / Admin accounts) ───────────────
