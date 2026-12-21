@@ -65,9 +65,20 @@ function parseLocation(location) {
 
 
 /** Lazily fetch (or create) the singleton OfficeTiming document. */
+// async function getOfficeTiming() {
+//   let doc = await OfficeTiming.findOne({ key: "default" });
+//   if (!doc) doc = await OfficeTiming.create({ key: "default" });
+//   return doc;
+// }
+/** Lazily fetch (or create) the singleton OfficeTiming document. Cached 60 s. */
+let _timingCache = { doc: null, at: 0 };
+const TIMING_TTL_MS = 60_000;
 async function getOfficeTiming() {
-  let doc = await OfficeTiming.findOne({ key: "default" });
-  if (!doc) doc = await OfficeTiming.create({ key: "default" });
+  const now = Date.now();
+  if (_timingCache.doc && now - _timingCache.at < TIMING_TTL_MS) return _timingCache.doc;
+  let doc = await OfficeTiming.findOne({ key: "default" }).lean();
+  if (!doc) doc = (await OfficeTiming.create({ key: "default" })).toObject();
+  _timingCache = { doc, at: now };
   return doc;
 }
 
@@ -83,19 +94,31 @@ export const clockIn = async (req, res) => {
     if (!employeeId)
       return res.status(400).json({ error: "employeeId is required" });
 
-    const existing = await Attendance.findOne({ employeeId, date });
+    // const existing = await Attendance.findOne({ employeeId, date });
+    // if (existing)
+    //   return res.status(409).json({ error: "Already clocked in today" });
+
+    // // ── Office timing check ──────────────────────────────────────────────────
+    // const timing = await getOfficeTiming();
+    // const startTimeMins = hhmmToMinutes(timing.startTime);
+        // 3 independent reads in parallel (was 3 sequential DB round-trips)
+    const [existing, timing, perms] = await Promise.all([
+      Attendance.findOne({ employeeId, date }).select("_id").lean(),
+      getOfficeTiming(),
+      getApprovedPermissions(employeeId, date),
+    ]);
     if (existing)
       return res.status(409).json({ error: "Already clocked in today" });
 
     // ── Office timing check ──────────────────────────────────────────────────
-    const timing = await getOfficeTiming();
     const startTimeMins = hhmmToMinutes(timing.startTime);
+    
     const cutoffMins = startTimeMins + timing.graceMinutes;
     const clockInMin = timeStrToMinutes(time);
 
     // Approved permissions move the effective shift start (e.g. 09:30-10:30
     // permission → no late warning until 10:30 + grace).
-    const perms = await getApprovedPermissions(employeeId, date);
+    // const perms = await getApprovedPermissions(employeeId, date);
     const { lateLogin, lateByMinutes } = evalLogin({
       clockInMins: clockInMin, startMins: startTimeMins,
       endMins: hhmmToMinutes(timing.endTime), graceMinutes: timing.graceMinutes, perms,
@@ -129,6 +152,10 @@ export const clockIn = async (req, res) => {
       },
     });
   } catch (err) {
+    // console.error("Clock-In Error:", err);
+    // return res.status(500).json({ error: err.message });
+        if (err?.code === 11000)
+      return res.status(409).json({ error: "Already clocked in today" });
     console.error("Clock-In Error:", err);
     return res.status(500).json({ error: err.message });
   }

@@ -51,6 +51,8 @@ dayjs.extend(utc);
 dayjs.extend(timezone);
 
 const IST = 'Asia/Kolkata';
+const DASH_TTL_MS = 15_000;
+const dashCache = new Map();
 
 // ════════════════════════════════════════════════════════════════════════════
 // Helpers
@@ -98,6 +100,19 @@ export const getEmployeeDashboard = async (req, res) => {
     try {
         const user = req.user;
         const employeeMongoId = user._id;
+
+        // 15 s per-employee cache: repeated dashboard hits during the rush cost 0 DB ops
+        const cacheKey = String(employeeMongoId);
+        const hit = dashCache.get(cacheKey);
+        if (hit && Date.now() - hit.at < DASH_TTL_MS) return res.json(hit.body);
+        const _json = res.json.bind(res);
+        res.json = (body) => {
+            if (body?.success) {
+                if (dashCache.size > 2000) dashCache.clear();
+                dashCache.set(cacheKey, { at: Date.now(), body });
+            }
+            return _json(body);
+        };
 
         const employee = await Employee.findById(employeeMongoId)
             .select('firstName lastName employeeId status isUpdated department designation profileImage isPermanentEmp doj dateOfBirth officialEmail')
@@ -446,9 +461,18 @@ function buildTodayAttendance({ todayAtt, todayStr, officeTiming, breakPolicy })
     const activeBreak = todayAtt.breaks?.find((b) => b.start && !b.end);
     const onBreakNow = !!activeBreak;
 
-    const workMinutes = calcDurationMinutes(todayAtt.clockIn, todayAtt.clockOut);
+    // const workMinutes = calcDurationMinutes(todayAtt.clockIn, todayAtt.clockOut);
+    // const breakMinutes = (todayAtt.breaks ?? []).reduce(
+    //     (acc, b) => acc + (calcDurationMinutes(b.start, b.end) || 0), 0,
+    // );
+
+        const nowTime = getNow().time;   // IST "h:mm:ss A"
+    const workMinutes = calcDurationMinutes(
+        todayAtt.clockIn,
+        todayAtt.clockOut || (todayAtt.clockIn ? nowTime : null),
+    );
     const breakMinutes = (todayAtt.breaks ?? []).reduce(
-        (acc, b) => acc + (calcDurationMinutes(b.start, b.end) || 0), 0,
+        (acc, b) => acc + (calcDurationMinutes(b.start, b.end || (b.start ? nowTime : null)) || 0), 0,
     );
     const netWorkMinutes = workMinutes != null ? workMinutes - breakMinutes : null;
 
