@@ -3,9 +3,15 @@ import Leave from "../model/Leave.js";
 import PayrollRelease from "../model/Payrollrelease.js";
 import PayslipHistory from "../model/Paysliphistory.js";
 import { computeSalaryViolations } from "./Violationgracepolicycontroller.js";
-import { computeCycleWindow, getSalaryCycleStartDay } from "../utils/Salarycyclehelper.js";
+import {
+  computeCycleWindow,
+  getSalaryCycleStartDay,
+} from "../utils/Salarycyclehelper.js";
 import { getDisplayName } from "../utils/displayName.js";
-import { calculateSalaryFromCTC, computeWorkedDaysAndPay } from "../utils/Salarycalc.js";
+import {
+  calculateSalaryFromCTC,
+  computeWorkedDaysAndPay,
+} from "../utils/Salarycalc.js";
 import { generatePayslip } from "../services/Payslipservice.js";
 import { generateSalaryViolationReport } from "../services/Salaryviolationreportservice.js";
 import Joi from "joi";
@@ -13,8 +19,19 @@ import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc.js";
 dayjs.extend(utc);
 
-const STANDARD_DAYS = 30;
+const STANDARD_DAYS = 30; // fallback only
 
+/** Days of the pay window, inclusive (cycle 21–20 → 30/31/28/29). */
+function daysInWindow(startStr, endStr) {
+  const d =
+    dayjs
+      .utc(endStr)
+      .startOf("day")
+      .diff(dayjs.utc(startStr).startOf("day"), "day") + 1;
+  return d > 0
+    ? d
+    : dayjs.utc(`${String(startStr).slice(0, 7)}-01`).daysInMonth();
+}
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 async function getRelease(month) {
@@ -28,9 +45,10 @@ async function getRelease(month) {
 /** Full details of the HR/Admin performing the current request. */
 function actorDetails(req) {
   const u = req.user || {};
-  const name = [u.firstName, u.lastName].filter(Boolean).join(" ") || u.name || null;
+  const name =
+    [u.firstName, u.lastName].filter(Boolean).join(" ") || u.name || null;
   return {
-    userId: u._id ? String(u._id) : (u.userId ? String(u.userId) : null),
+    userId: u._id ? String(u._id) : u.userId ? String(u.userId) : null,
     employeeId: u.employeeId ?? null,
     name,
     email: u.email ?? null,
@@ -48,9 +66,27 @@ function actorLabel(d) {
  * Append an entry to the month's payroll activity log.
  * `changes` = [{ field, from, to }] — exactly what was changed.
  */
-function logActivity(release, action, by, { employeeId = null, employeeIds = undefined, changes = [], meta = null } = {}) {
+function logActivity(
+  release,
+  action,
+  by,
+  {
+    employeeId = null,
+    employeeIds = undefined,
+    changes = [],
+    meta = null,
+  } = {},
+) {
   if (!Array.isArray(release.activityLog)) release.activityLog = [];
-  release.activityLog.push({ action, employeeId, employeeIds, changes, meta, by, at: new Date() });
+  release.activityLog.push({
+    action,
+    employeeId,
+    employeeIds,
+    changes,
+    meta,
+    by,
+    at: new Date(),
+  });
   release.markModified("activityLog");
 }
 
@@ -68,7 +104,9 @@ async function getLopDaysForWindow(employeeId, windowStart, windowEnd) {
     status: "APPROVED",
     startDate: { $lte: dayjs.utc(windowEnd).endOf("day").toDate() },
     endDate: { $gte: dayjs.utc(windowStart).startOf("day").toDate() },
-  }).select("startDate endDate totalDays lopDays").lean();
+  })
+    .select("startDate endDate totalDays lopDays")
+    .lean();
 
   // Also count partial-LOP (split CL+LOP) via lopDays field on CASUAL leaves
   const splitLeaves = await Leave.find({
@@ -78,13 +116,17 @@ async function getLopDaysForWindow(employeeId, windowStart, windowEnd) {
     lopDays: { $gt: 0 },
     startDate: { $lte: dayjs.utc(windowEnd).endOf("day").toDate() },
     endDate: { $gte: dayjs.utc(windowStart).startOf("day").toDate() },
-  }).select("lopDays").lean();
+  })
+    .select("lopDays")
+    .lean();
 
-  const fullLop = leaves.reduce((s, l) => s + (l.lopDays ?? l.totalDays ?? 0), 0);
+  const fullLop = leaves.reduce(
+    (s, l) => s + (l.lopDays ?? l.totalDays ?? 0),
+    0,
+  );
   const splitLop = splitLeaves.reduce((s, l) => s + (l.lopDays ?? 0), 0);
   return fullLop + splitLop;
 }
-
 
 /**
  * Bulk version of getLopDaysForWindow — fetches LOP days for many employees
@@ -150,7 +192,11 @@ function joinedByCycleEndFilter(windowEndStr) {
   const cutoff = new Date(`${windowEndStr}T23:59:59.999Z`);
   return {
     isActive: true,
-    $or: [{ doj: { $lte: cutoff } }, { doj: null }, { doj: { $exists: false } }],
+    $or: [
+      { doj: { $lte: cutoff } },
+      { doj: null },
+      { doj: { $exists: false } },
+    ],
   };
 }
 
@@ -165,7 +211,9 @@ async function getCycleEndForMonth(month) {
 /** Ids of active employees eligible for the given payroll month's cycle. */
 async function getEligibleEmployeeIds(month) {
   const endDate = await getCycleEndForMonth(month);
-  const emps = await Employee.find(joinedByCycleEndFilter(endDate)).select("employeeId").lean();
+  const emps = await Employee.find(joinedByCycleEndFilter(endDate))
+    .select("employeeId")
+    .lean();
   return emps.map((e) => e.employeeId);
 }
 
@@ -174,27 +222,34 @@ async function getEligibleEmployeeIds(month) {
  * Returns { month, window, employees: [...] } where each employee has
  * salary breakdown, violation list, lop, worked days, net — with skips applied.
  */
-async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache = false } = {}) {
+async function buildPayroll(
+  month,
+  { employeeId, skipSnapshot = false, noCache = false } = {},
+) {
   // Resolve cycle window from the violations engine (it knows the salary cycle).
   // We pass month=YYYY-MM so the window is that calendar month's cycle.
   const v = await computeSalaryViolations({ month, employeeId, noCache });
 
   const windowStart = v.windowInfo?.startDate ?? `${month}-01`;
-  const windowEnd = v.windowInfo?.endDate ?? dayjs.utc(`${month}-01`).endOf("month").format("YYYY-MM-DD");
+  // const windowEnd = v.windowInfo?.endDate ?? dayjs.utc(`${month}-01`).endOf("month").format("YYYY-MM-DD");
+  const windowEnd =
+    v.windowInfo?.endDate ??
+    dayjs.utc(`${month}-01`).endOf("month").format("YYYY-MM-DD");
+  const STD_DAYS = daysInWindow(windowStart, windowEnd);
 
   // Read-only + without the (ever-growing) activity log; create the month doc only if missing
   const release =
     (await PayrollRelease.findOne({ month }).select("-activityLog").lean()) ??
     (await getRelease(month));
   const skipMap = {};
-  for (const s of (release.skipped ?? [])) {
+  for (const s of release.skipped ?? []) {
     skipMap[s.employeeId] = new Set(s.violationIds ?? []);
   }
   const skipAll = release.skipAllForEveryone;
 
   // Per-employee state: manual worked-days override + selective release
   const stateMap = {};
-  for (const st of (release.empState ?? [])) {
+  for (const st of release.empState ?? []) {
     stateMap[st.employeeId] = st;
   }
 
@@ -206,13 +261,17 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
   let employees;
   if (employeeId) {
     const emp = await Employee.findOne({ employeeId })
-      .select("employeeId firstName lastName nameAsPerAadhaar fatherName designation department annualSalary officialEmail doj panNumber bankDetails salaryAccountDetails address")
+      .select(
+        "employeeId firstName lastName nameAsPerAadhaar fatherName designation department annualSalary officialEmail doj panNumber bankDetails salaryAccountDetails address",
+      )
       .lean();
     employees = emp ? [emp] : [];
   } else {
     // Only employees who had joined by the cycle END date (e.g. DOJ <= 15 Sep for Sep payroll)
     employees = await Employee.find(joinedByCycleEndFilter(windowEnd))
-      .select("employeeId firstName lastName nameAsPerAadhaar fatherName designation department annualSalary officialEmail doj panNumber bankDetails salaryAccountDetails address")
+      .select(
+        "employeeId firstName lastName nameAsPerAadhaar fatherName designation department annualSalary officialEmail doj panNumber bankDetails salaryAccountDetails address",
+      )
       .lean();
   }
 
@@ -229,8 +288,10 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
     const ctcMonthly = (emp.annualSalary ?? 0) / 12;
     const breakdown = calculateSalaryFromCTC(ctcMonthly);
 
-    const hasSalaryAcc = !!(emp.salaryAccountDetails?.accountNumber);
-    const salaryAcc = hasSalaryAcc ? emp.salaryAccountDetails : (emp.bankDetails ?? {});
+    const hasSalaryAcc = !!emp.salaryAccountDetails?.accountNumber;
+    const salaryAcc = hasSalaryAcc
+      ? emp.salaryAccountDetails
+      : (emp.bankDetails ?? {});
 
     const empViol = byEmp[emp.employeeId];
     const allDays = empViol?.days ?? [];
@@ -252,7 +313,8 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
         // Each non-not-marked violation TYPE on the day counts 0.5
         if (d.isLate) otherViolationCount += 1;
         if (d.isEarlyLogout) otherViolationCount += 1;
-        if (d.hasBreakViolation) otherViolationCount += d.breakViolations.length;
+        if (d.hasBreakViolation)
+          otherViolationCount += d.breakViolations.length;
         if (d.isMissedClockOut) otherViolationCount += 1;
       }
     }
@@ -260,14 +322,20 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
     const lopDays = lopDaysMap.get(emp.employeeId) ?? 0;
 
     const empSt = stateMap[emp.employeeId] ?? {};
-    const hasEmpState = Object.prototype.hasOwnProperty.call(stateMap, emp.employeeId);
+    const hasEmpState = Object.prototype.hasOwnProperty.call(
+      stateMap,
+      emp.employeeId,
+    );
     const manualWorkedDays = empSt.manualWorkedDays;
     const manualViolations = empSt.manualViolations ?? [];
 
     // Manual violations add their dayCost on top of auto violation days.
     // Expressed as "otherViolationCount equivalents" so it flows through the
     // same 0.5-per-count math: a 1-day manual violation = 2 counts of 0.5.
-    const manualViolationDayCost = manualViolations.reduce((s, mv) => s + (Number(mv.dayCost) || 0), 0);
+    const manualViolationDayCost = manualViolations.reduce(
+      (s, mv) => s + (Number(mv.dayCost) || 0),
+      0,
+    );
 
     let pay;
     if (manualWorkedDays != null) {
@@ -277,7 +345,8 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
         lopDays: 0,
         notMarkedDays: 0,
         otherViolationCount: 0,
-        standardDays: STANDARD_DAYS,
+        // standardDays: STANDARD_DAYS,
+        standardDays: STD_DAYS,
         manualWorkedDays,
       });
     } else {
@@ -287,7 +356,8 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
         notMarkedDays,
         otherViolationCount,
         extraViolationDayCost: manualViolationDayCost, // manual violations add here
-        standardDays: STANDARD_DAYS,
+        // standardDays: STANDARD_DAYS,
+        standardDays: STD_DAYS,
         notMarkedDayCost: v.gracePolicy?.notMarkedDeductionDays ?? 2,
         perViolationDayCost: v.gracePolicy?.violationDayCost ?? 0.5,
       });
@@ -318,15 +388,16 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
       personalIfscCode: emp.bankDetails?.ifscCode ?? "",
       salaryBankName: emp.salaryAccountDetails?.bankName ?? "",
       salaryBranchName: emp.salaryAccountDetails?.branchName ?? "",
-      salaryNameInBankAccount: emp.salaryAccountDetails?.nameInBankAccount ?? "",
+      salaryNameInBankAccount:
+        emp.salaryAccountDetails?.nameInBankAccount ?? "",
       salaryAccountNumber: emp.salaryAccountDetails?.accountNumber ?? "",
       salaryIfscCode: emp.salaryAccountDetails?.ifscCode ?? "",
       uanNo: emp.bankDetails?.uanNumber ?? "",
       pan: emp.panNumber ?? "",
       location: emp.address?.city ?? "Chennai",
 
-      breakdown,         // full (un-prorated) component amounts
-      pay,               // prorated earnings, deductions, worked days, net
+      breakdown, // full (un-prorated) component amounts
+      pay, // prorated earnings, deductions, worked days, net
 
       // Violations (with skip status so the UI can show/toggle)
       violations: allDays.map((d) => ({
@@ -343,8 +414,11 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
         // Salary days this entry deducts (uses HR's violation-policy settings)
         dayCost: d.isNotMarked
           ? (v.gracePolicy?.notMarkedDeductionDays ?? 2)
-          : ((d.isLate ? 1 : 0) + (d.isEarlyLogout ? 1 : 0) + (d.hasBreakViolation ? (d.breakViolations?.length ?? 0) : 0) + (d.isMissedClockOut ? 1 : 0))
-            * (v.gracePolicy?.violationDayCost ?? 0.5),
+          : ((d.isLate ? 1 : 0) +
+              (d.isEarlyLogout ? 1 : 0) +
+              (d.hasBreakViolation ? (d.breakViolations?.length ?? 0) : 0) +
+              (d.isMissedClockOut ? 1 : 0)) *
+            (v.gracePolicy?.violationDayCost ?? 0.5),
         skipped: skipAll ? true : empSkips.has(violationId(d)),
       })),
       activeViolationCount: activeDays.length,
@@ -355,7 +429,8 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
       released: hasEmpState ? !!empSt.released : !!release.released,
       releasedAt: empSt.releasedAt ?? release.releasedAt ?? null,
       releasedBy: empSt.releasedBy ?? release.releasedBy ?? null,
-      releasedByDetails: empSt.releasedByDetails ?? release.releasedByDetails ?? null,
+      releasedByDetails:
+        empSt.releasedByDetails ?? release.releasedByDetails ?? null,
       revertedAt: empSt.revertedAt ?? null,
       revertedBy: empSt.revertedBy ?? null,
       revertedByDetails: empSt.revertedByDetails ?? null,
@@ -372,7 +447,10 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
 
       // HR-added manual violations
       manualViolations: manualViolations.map((mv) => ({
-        id: mv.id, message: mv.message, date: mv.date, dayCost: mv.dayCost,
+        id: mv.id,
+        message: mv.message,
+        date: mv.date,
+        dayCost: mv.dayCost,
       })),
       manualViolationDayCost,
     });
@@ -386,10 +464,18 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
   // skipSnapshot=true returns purely LIVE data (used when creating a snapshot).
   if (!skipSnapshot) {
     // Only released employees can be frozen — don't pull snapshots for everyone
-    const releasedIds = result.filter((r) => r.released).map((r) => r.employeeId);
-    const snapQuery = { month, isCurrent: true, employeeId: { $in: releasedIds } };
+    const releasedIds = result
+      .filter((r) => r.released)
+      .map((r) => r.employeeId);
+    const snapQuery = {
+      month,
+      isCurrent: true,
+      employeeId: { $in: releasedIds },
+    };
     const snapshots = releasedIds.length
-      ? await PayslipHistory.find(snapQuery).select("employeeId version snapshot").lean()
+      ? await PayslipHistory.find(snapQuery)
+          .select("employeeId version snapshot")
+          .lean()
       : [];
     const snapMap = {};
     for (const s of snapshots) snapMap[s.employeeId] = s;
@@ -401,10 +487,12 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
         r.breakdown = f.breakdown ?? r.breakdown;
         r.pay = f.pay ?? r.pay;
         r.violations = f.violations ?? r.violations;
-        r.activeViolationCount = f.activeViolationCount ?? r.activeViolationCount;
+        r.activeViolationCount =
+          f.activeViolationCount ?? r.activeViolationCount;
         r.totalViolationCount = f.totalViolationCount ?? r.totalViolationCount;
         r.manualViolations = f.manualViolations ?? r.manualViolations;
-        r.manualViolationDayCost = f.manualViolationDayCost ?? r.manualViolationDayCost;
+        r.manualViolationDayCost =
+          f.manualViolationDayCost ?? r.manualViolationDayCost;
         r.ctcMonthly = f.ctcMonthly ?? r.ctcMonthly;
         r.frozen = true;
         r.version = snap.version;
@@ -414,7 +502,11 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
 
   return {
     month,
-    window: { startDate: windowStart, endDate: windowEnd, label: v.windowInfo?.label ?? month },
+    window: {
+      startDate: windowStart,
+      endDate: windowEnd,
+      label: v.windowInfo?.label ?? month,
+    },
     released: release.released,
     releasedAt: release.releasedAt,
     skipAllForEveryone: skipAll,
@@ -429,7 +521,9 @@ async function buildPayroll(month, { employeeId, skipSnapshot = false, noCache =
 export const getPayroll = async (req, res) => {
   try {
     const month = req.query.month || dayjs.utc().format("YYYY-MM");
-    const data = await buildPayroll(month, { noCache: req.query.refresh === "1" || req.query.refresh === "true" });
+    const data = await buildPayroll(month, {
+      noCache: req.query.refresh === "1" || req.query.refresh === "true",
+    });
     return res.status(200).json({ success: true, ...data });
   } catch (err) {
     console.error("getPayroll Error:", err);
@@ -452,22 +546,30 @@ export const updateSkippedViolations = async (req, res) => {
   try {
     const { month, employeeId, violationIds = [] } = req.body;
     if (!month || !employeeId)
-      return res.status(400).json({ success: false, message: "month and employeeId required" });
+      return res
+        .status(400)
+        .json({ success: false, message: "month and employeeId required" });
 
     if (await isEmployeeReleased(month, employeeId))
-      return res.status(409).json({ success: false, message: "Slip is released. Revert it first to make changes." });
+      return res.status(409).json({
+        success: false,
+        message: "Slip is released. Revert it first to make changes.",
+      });
 
     const by = actorDetails(req);
     const release = await getRelease(month);
     const idx = release.skipped.findIndex((s) => s.employeeId === employeeId);
-    const previousIds = idx >= 0 ? [...(release.skipped[idx].violationIds ?? [])] : [];
+    const previousIds =
+      idx >= 0 ? [...(release.skipped[idx].violationIds ?? [])] : [];
     if (idx >= 0) release.skipped[idx].violationIds = violationIds;
     else release.skipped.push({ employeeId, violationIds });
 
     release.updatedBy = actorLabel(by);
     logActivity(release, "VIOLATIONS_SKIP_UPDATED", by, {
       employeeId,
-      changes: [{ field: "skippedViolationIds", from: previousIds, to: violationIds }],
+      changes: [
+        { field: "skippedViolationIds", from: previousIds, to: violationIds },
+      ],
     });
     release.markModified("skipped");
     await release.save();
@@ -484,7 +586,10 @@ export const updateSkippedViolations = async (req, res) => {
 export const skipAllViolations = async (req, res) => {
   try {
     const { month, skipAll = true } = req.body;
-    if (!month) return res.status(400).json({ success: false, message: "month required" });
+    if (!month)
+      return res
+        .status(400)
+        .json({ success: false, message: "month required" });
 
     const by = actorDetails(req);
     const release = await getRelease(month);
@@ -492,11 +597,15 @@ export const skipAllViolations = async (req, res) => {
     release.skipAllForEveryone = !!skipAll;
     release.updatedBy = actorLabel(by);
     logActivity(release, "SKIP_ALL_VIOLATIONS_SET", by, {
-      changes: [{ field: "skipAllForEveryone", from: previousSkipAll, to: !!skipAll }],
+      changes: [
+        { field: "skipAllForEveryone", from: previousSkipAll, to: !!skipAll },
+      ],
     });
     await release.save();
 
-    return res.status(200).json({ success: true, skipAllForEveryone: release.skipAllForEveryone });
+    return res
+      .status(200)
+      .json({ success: true, skipAllForEveryone: release.skipAllForEveryone });
   } catch (err) {
     console.error("skipAllViolations Error:", err);
     return res.status(500).json({ success: false, message: err.message });
@@ -523,7 +632,12 @@ async function snapshotEmployee(month, employeeId, by, byDetails = null) {
     violationSnapshot = {
       employee: ve,
       manualViolations: emp.manualViolations ?? [],
-      cycle: { label: vr.windowInfo?.label ?? month, startDate: vr.windowInfo?.startDate, endDate: vr.windowInfo?.endDate, startDay: vr.startDay },
+      cycle: {
+        label: vr.windowInfo?.label ?? month,
+        startDate: vr.windowInfo?.startDate,
+        endDate: vr.windowInfo?.endDate,
+        startDay: vr.startDay,
+      },
       officeTiming: vr.officeTiming,
       gracePolicy: vr.gracePolicy,
     };
@@ -532,15 +646,25 @@ async function snapshotEmployee(month, employeeId, by, byDetails = null) {
   }
 
   // Determine next version
-  const last = await PayslipHistory.findOne({ month, employeeId }).sort({ version: -1 }).lean();
+  const last = await PayslipHistory.findOne({ month, employeeId })
+    .sort({ version: -1 })
+    .lean();
   const nextVersion = (last?.version ?? 0) + 1;
 
   // Retire previous current snapshot(s)
-  await PayslipHistory.updateMany({ month, employeeId, isCurrent: true }, { $set: { isCurrent: false } });
+  await PayslipHistory.updateMany(
+    { month, employeeId, isCurrent: true },
+    { $set: { isCurrent: false } },
+  );
 
   await PayslipHistory.create({
-    month, employeeId, version: nextVersion,
-    releasedAt: new Date(), releasedBy: by, releasedByDetails: byDetails, isCurrent: true,
+    month,
+    employeeId,
+    version: nextVersion,
+    releasedAt: new Date(),
+    releasedBy: by,
+    releasedByDetails: byDetails,
+    isCurrent: true,
     snapshot: emp,
     violationSnapshot,
     cycleLabel: live.window?.label ?? month,
@@ -551,7 +675,10 @@ async function snapshotEmployee(month, employeeId, by, byDetails = null) {
 export const releasePayroll = async (req, res) => {
   try {
     const { month, employeeIds } = req.body;
-    if (!month) return res.status(400).json({ success: false, message: "month required" });
+    if (!month)
+      return res
+        .status(400)
+        .json({ success: false, message: "month required" });
 
     const release = await getRelease(month);
     const now = new Date();
@@ -582,9 +709,14 @@ export const releasePayroll = async (req, res) => {
       const version = await snapshotEmployee(month, empId, by, byDetails);
       if (version !== null) releasedVersions[empId] = version;
       upsertEmpState(empId, {
-        released: true, releasedAt: now, releasedBy: by, releasedByDetails: byDetails,
+        released: true,
+        releasedAt: now,
+        releasedBy: by,
+        releasedByDetails: byDetails,
         // A fresh release supersedes any earlier revert marker on this entry
-        revertedAt: null, revertedBy: null, revertedByDetails: null,
+        revertedAt: null,
+        revertedBy: null,
+        revertedByDetails: null,
       });
     }
 
@@ -592,14 +724,22 @@ export const releasePayroll = async (req, res) => {
     logActivity(release, "RELEASED", byDetails, {
       employeeIds: targetIds,
       meta: {
-        scope: Array.isArray(employeeIds) && employeeIds.length > 0 ? "SELECTED" : "ALL",
+        scope:
+          Array.isArray(employeeIds) && employeeIds.length > 0
+            ? "SELECTED"
+            : "ALL",
         versions: releasedVersions,
       },
     });
     release.markModified("empState");
     await release.save();
 
-    return res.status(200).json({ success: true, month, releasedCount: targetIds.length, releasedAt: now });
+    return res.status(200).json({
+      success: true,
+      month,
+      releasedCount: targetIds.length,
+      releasedAt: now,
+    });
   } catch (err) {
     console.error("releasePayroll Error:", err);
     return res.status(500).json({ success: false, message: err.message });
@@ -613,7 +753,10 @@ export const releasePayroll = async (req, res) => {
 export const publishPayroll = async (req, res) => {
   try {
     const { month, employeeIds } = req.body;
-    if (!month) return res.status(400).json({ success: false, message: "month required" });
+    if (!month)
+      return res
+        .status(400)
+        .json({ success: false, message: "month required" });
 
     const release = await getRelease(month);
     const now = new Date();
@@ -623,34 +766,57 @@ export const publishPayroll = async (req, res) => {
     // Determine which empState entries are eligible (released = true)
     const releasedEntries = release.empState.filter((s) => s.released);
     if (releasedEntries.length === 0)
-      return res.status(400).json({ success: false, message: "No released slips to publish. Release (verify) first." });
+      return res.status(400).json({
+        success: false,
+        message: "No released slips to publish. Release (verify) first.",
+      });
 
     let targets;
     if (Array.isArray(employeeIds) && employeeIds.length > 0) {
       const set = new Set(employeeIds);
       targets = releasedEntries.filter((s) => set.has(s.employeeId));
       // Block any requested id that isn't released yet
-      const notReleased = employeeIds.filter((id) => !releasedEntries.some((s) => s.employeeId === id));
+      const notReleased = employeeIds.filter(
+        (id) => !releasedEntries.some((s) => s.employeeId === id),
+      );
       if (notReleased.length > 0)
-        return res.status(400).json({ success: false, message: `Release first for: ${notReleased.join(", ")}` });
+        return res.status(400).json({
+          success: false,
+          message: `Release first for: ${notReleased.join(", ")}`,
+        });
     } else {
       targets = releasedEntries;
     }
 
     targets.forEach((s) => {
-      s.published = true; s.publishedAt = now; s.publishedBy = by; s.publishedByDetails = byDetails;
+      s.published = true;
+      s.publishedAt = now;
+      s.publishedBy = by;
+      s.publishedByDetails = byDetails;
       // A fresh publish supersedes any earlier unpublish marker
-      s.unpublishedAt = null; s.unpublishedBy = null; s.unpublishedByDetails = null;
+      s.unpublishedAt = null;
+      s.unpublishedBy = null;
+      s.unpublishedByDetails = null;
     });
     release.updatedBy = by;
     logActivity(release, "PUBLISHED", byDetails, {
       employeeIds: targets.map((s) => s.employeeId),
-      meta: { scope: Array.isArray(employeeIds) && employeeIds.length > 0 ? "SELECTED" : "ALL_RELEASED" },
+      meta: {
+        scope:
+          Array.isArray(employeeIds) && employeeIds.length > 0
+            ? "SELECTED"
+            : "ALL_RELEASED",
+      },
     });
     release.markModified("empState");
     await release.save();
 
-    return res.status(200).json({ success: true, month, publishedCount: targets.length, publishedAt: now });
+    return res.status(200).json({
+      success: true,
+      month,
+      publishedCount: targets.length,
+      publishedAt: now,
+    });
   } catch (err) {
     console.error("publishPayroll Error:", err);
     return res.status(500).json({ success: false, message: err.message });
@@ -662,7 +828,10 @@ export const publishPayroll = async (req, res) => {
 export const unpublishPayroll = async (req, res) => {
   try {
     const { month, employeeIds } = req.body;
-    if (!month) return res.status(400).json({ success: false, message: "month required" });
+    if (!month)
+      return res
+        .status(400)
+        .json({ success: false, message: "month required" });
     const release = await getRelease(month);
     const now = new Date();
     const byDetails = actorDetails(req);
@@ -672,9 +841,12 @@ export const unpublishPayroll = async (req, res) => {
     const unpublish = (s) => {
       if (s.published) {
         unpublishedIds.push(s.employeeId);
-        s.unpublishedAt = now; s.unpublishedBy = by; s.unpublishedByDetails = byDetails;
+        s.unpublishedAt = now;
+        s.unpublishedBy = by;
+        s.unpublishedByDetails = byDetails;
       }
-      s.published = false; s.publishedAt = null;
+      s.published = false;
+      s.publishedAt = null;
     };
 
     if (Array.isArray(employeeIds) && employeeIds.length > 0) {
@@ -688,7 +860,12 @@ export const unpublishPayroll = async (req, res) => {
     release.updatedBy = by;
     logActivity(release, "UNPUBLISHED", byDetails, {
       employeeIds: unpublishedIds,
-      meta: { scope: Array.isArray(employeeIds) && employeeIds.length > 0 ? "SELECTED" : "ALL" },
+      meta: {
+        scope:
+          Array.isArray(employeeIds) && employeeIds.length > 0
+            ? "SELECTED"
+            : "ALL",
+      },
     });
     release.markModified("empState");
     await release.save();
@@ -706,17 +883,25 @@ export const setManualWorkedDays = async (req, res) => {
   try {
     const { month, employeeId, workedDays } = req.body;
     if (!month || !employeeId)
-      return res.status(400).json({ success: false, message: "month and employeeId required" });
+      return res
+        .status(400)
+        .json({ success: false, message: "month and employeeId required" });
 
     if (await isEmployeeReleased(month, employeeId))
-      return res.status(409).json({ success: false, message: "Slip is released. Revert it first to make changes." });
+      return res.status(409).json({
+        success: false,
+        message: "Slip is released. Revert it first to make changes.",
+      });
 
     // Coerce: null/""/undefined → clear override; otherwise a finite number.
     let value = null;
     if (workedDays !== null && workedDays !== "" && workedDays !== undefined) {
       value = Number(workedDays);
       if (!Number.isFinite(value) || value < 0)
-        return res.status(400).json({ success: false, message: "workedDays must be a non-negative number" });
+        return res.status(400).json({
+          success: false,
+          message: "workedDays must be a non-negative number",
+        });
       // Clamp to the standard cycle length
       if (value > 30) value = 30;
     }
@@ -724,22 +909,32 @@ export const setManualWorkedDays = async (req, res) => {
     const by = actorDetails(req);
     const release = await getRelease(month);
     const idx = release.empState.findIndex((s) => s.employeeId === employeeId);
-    const previousValue = idx >= 0 ? (release.empState[idx].manualWorkedDays ?? null) : null;
+    const previousValue =
+      idx >= 0 ? (release.empState[idx].manualWorkedDays ?? null) : null;
     if (idx >= 0) {
       release.empState[idx].manualWorkedDays = value;
     } else {
       release.empState.push({ employeeId, manualWorkedDays: value });
     }
     release.updatedBy = actorLabel(by);
-    logActivity(release, value === null ? "MANUAL_WORKED_DAYS_CLEARED" : "MANUAL_WORKED_DAYS_SET", by, {
-      employeeId,
-      changes: [{ field: "manualWorkedDays", from: previousValue, to: value }],
-    });
+    logActivity(
+      release,
+      value === null ? "MANUAL_WORKED_DAYS_CLEARED" : "MANUAL_WORKED_DAYS_SET",
+      by,
+      {
+        employeeId,
+        changes: [
+          { field: "manualWorkedDays", from: previousValue, to: value },
+        ],
+      },
+    );
     // Force Mongoose to persist the nested-array change.
     release.markModified("empState");
     await release.save();
 
-    return res.status(200).json({ success: true, employeeId, manualWorkedDays: value });
+    return res
+      .status(200)
+      .json({ success: true, employeeId, manualWorkedDays: value });
   } catch (err) {
     console.error("setManualWorkedDays Error:", err);
     return res.status(500).json({ success: false, message: err.message });
@@ -752,19 +947,31 @@ export const addManualViolation = async (req, res) => {
   try {
     const { month, employeeId, message, date, dayCost } = req.body;
     if (!month || !employeeId || !message || !date)
-      return res.status(400).json({ success: false, message: "month, employeeId, message and date are required" });
+      return res.status(400).json({
+        success: false,
+        message: "month, employeeId, message and date are required",
+      });
 
     const cost = Number(dayCost);
     if (!Number.isFinite(cost) || cost <= 0)
-      return res.status(400).json({ success: false, message: "dayCost must be a positive number" });
+      return res
+        .status(400)
+        .json({ success: false, message: "dayCost must be a positive number" });
 
     if (await isEmployeeReleased(month, employeeId))
-      return res.status(409).json({ success: false, message: "Slip is released. Revert it first to make changes." });
+      return res.status(409).json({
+        success: false,
+        message: "Slip is released. Revert it first to make changes.",
+      });
 
     const release = await getRelease(month);
     let idx = release.empState.findIndex((s) => s.employeeId === employeeId);
-    if (idx < 0) { release.empState.push({ employeeId, manualViolations: [] }); idx = release.empState.length - 1; }
-    if (!release.empState[idx].manualViolations) release.empState[idx].manualViolations = [];
+    if (idx < 0) {
+      release.empState.push({ employeeId, manualViolations: [] });
+      idx = release.empState.length - 1;
+    }
+    if (!release.empState[idx].manualViolations)
+      release.empState[idx].manualViolations = [];
 
     const entry = {
       id: `mv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -801,7 +1008,10 @@ export const bulkUpdateManualEntries = async (req, res) => {
   try {
     const { month, entries } = req.body;
     if (!month || !Array.isArray(entries) || entries.length === 0)
-      return res.status(400).json({ success: false, message: "month and a non-empty entries array are required" });
+      return res.status(400).json({
+        success: false,
+        message: "month and a non-empty entries array are required",
+      });
 
     const by = actorDetails(req);
     const release = await getRelease(month);
@@ -810,28 +1020,63 @@ export const bulkUpdateManualEntries = async (req, res) => {
 
     for (const entry of entries) {
       const employeeId = entry?.employeeId;
-      if (!employeeId) { failed.push({ employeeId: null, message: "employeeId missing" }); continue; }
+      if (!employeeId) {
+        failed.push({ employeeId: null, message: "employeeId missing" });
+        continue;
+      }
 
       const st0 = release.empState.find((x) => x.employeeId === employeeId);
       const isReleased = st0 ? !!st0.released : !!release.released;
-      if (isReleased) { failed.push({ employeeId, message: "Slip is released. Revert it first to make changes." }); continue; }
+      if (isReleased) {
+        failed.push({
+          employeeId,
+          message: "Slip is released. Revert it first to make changes.",
+        });
+        continue;
+      }
 
       const hasDays = Object.prototype.hasOwnProperty.call(entry, "workedDays");
       const v = entry.violation;
-      if (!hasDays && !v) { failed.push({ employeeId, message: "Nothing to save" }); continue; }
+      if (!hasDays && !v) {
+        failed.push({ employeeId, message: "Nothing to save" });
+        continue;
+      }
 
       // ── validate everything before touching state ──
       let daysValue = null;
-      if (hasDays && entry.workedDays !== null && entry.workedDays !== "" && entry.workedDays !== undefined) {
+      if (
+        hasDays &&
+        entry.workedDays !== null &&
+        entry.workedDays !== "" &&
+        entry.workedDays !== undefined
+      ) {
         daysValue = Number(entry.workedDays);
-        if (!Number.isFinite(daysValue) || daysValue < 0) { failed.push({ employeeId, message: "workedDays must be a non-negative number" }); continue; }
+        if (!Number.isFinite(daysValue) || daysValue < 0) {
+          failed.push({
+            employeeId,
+            message: "workedDays must be a non-negative number",
+          });
+          continue;
+        }
         if (daysValue > 30) daysValue = 30;
       }
       let mv = null;
       if (v) {
         const cost = Number(v.dayCost);
-        if (!v.message || !String(v.message).trim() || !v.date) { failed.push({ employeeId, message: "violation needs message and date" }); continue; }
-        if (!Number.isFinite(cost) || cost <= 0) { failed.push({ employeeId, message: "dayCost must be a positive number" }); continue; }
+        if (!v.message || !String(v.message).trim() || !v.date) {
+          failed.push({
+            employeeId,
+            message: "violation needs message and date",
+          });
+          continue;
+        }
+        if (!Number.isFinite(cost) || cost <= 0) {
+          failed.push({
+            employeeId,
+            message: "dayCost must be a positive number",
+          });
+          continue;
+        }
         mv = {
           id: `mv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           message: String(v.message).trim(),
@@ -841,17 +1086,29 @@ export const bulkUpdateManualEntries = async (req, res) => {
       }
 
       let idx = release.empState.findIndex((x) => x.employeeId === employeeId);
-      if (idx < 0) { release.empState.push({ employeeId, manualViolations: [] }); idx = release.empState.length - 1; }
+      if (idx < 0) {
+        release.empState.push({ employeeId, manualViolations: [] });
+        idx = release.empState.length - 1;
+      }
       const st = release.empState[idx];
 
       if (hasDays) {
         const previousValue = st.manualWorkedDays ?? null;
         st.manualWorkedDays = daysValue;
-        logActivity(release, daysValue === null ? "MANUAL_WORKED_DAYS_CLEARED" : "MANUAL_WORKED_DAYS_SET", by, {
-          employeeId,
-          changes: [{ field: "manualWorkedDays", from: previousValue, to: daysValue }],
-          meta: { bulk: true },
-        });
+        logActivity(
+          release,
+          daysValue === null
+            ? "MANUAL_WORKED_DAYS_CLEARED"
+            : "MANUAL_WORKED_DAYS_SET",
+          by,
+          {
+            employeeId,
+            changes: [
+              { field: "manualWorkedDays", from: previousValue, to: daysValue },
+            ],
+            meta: { bulk: true },
+          },
+        );
       }
       if (mv) {
         if (!st.manualViolations) st.manualViolations = [];
@@ -871,7 +1128,12 @@ export const bulkUpdateManualEntries = async (req, res) => {
       await release.save();
     }
 
-    return res.status(200).json({ success: failed.length === 0, savedCount: saved.length, saved, failed });
+    return res.status(200).json({
+      success: failed.length === 0,
+      savedCount: saved.length,
+      saved,
+      failed,
+    });
   } catch (err) {
     console.error("bulkUpdateManualEntries Error:", err);
     return res.status(500).json({ success: false, message: err.message });
@@ -886,17 +1148,27 @@ export const removeManualViolation = async (req, res) => {
     const employeeId = req.query.employeeId || req.body?.employeeId;
     const violationId = req.query.violationId || req.body?.violationId;
     if (!month || !employeeId || !violationId)
-      return res.status(400).json({ success: false, message: "month, employeeId and violationId required" });
+      return res.status(400).json({
+        success: false,
+        message: "month, employeeId and violationId required",
+      });
 
     if (await isEmployeeReleased(month, employeeId))
-      return res.status(409).json({ success: false, message: "Slip is released. Revert it first to make changes." });
+      return res.status(409).json({
+        success: false,
+        message: "Slip is released. Revert it first to make changes.",
+      });
 
     const release = await getRelease(month);
     const idx = release.empState.findIndex((s) => s.employeeId === employeeId);
     if (idx >= 0 && release.empState[idx].manualViolations) {
-      const removed = release.empState[idx].manualViolations.find((mv) => mv.id === violationId) ?? null;
-      release.empState[idx].manualViolations =
-        release.empState[idx].manualViolations.filter((mv) => mv.id !== violationId);
+      const removed =
+        release.empState[idx].manualViolations.find(
+          (mv) => mv.id === violationId,
+        ) ?? null;
+      release.empState[idx].manualViolations = release.empState[
+        idx
+      ].manualViolations.filter((mv) => mv.id !== violationId);
       if (removed) {
         const by = actorDetails(req);
         release.updatedBy = actorLabel(by);
@@ -919,7 +1191,10 @@ export const removeManualViolation = async (req, res) => {
 export const unreleasePayroll = async (req, res) => {
   try {
     const { month, employeeIds } = req.body;
-    if (!month) return res.status(400).json({ success: false, message: "month required" });
+    if (!month)
+      return res
+        .status(400)
+        .json({ success: false, message: "month required" });
     const release = await getRelease(month);
     const now = new Date();
     const byDetails = actorDetails(req);
@@ -933,29 +1208,50 @@ export const unreleasePayroll = async (req, res) => {
         const eligibleIds = await getEligibleEmployeeIds(month);
         for (const eid of eligibleIds) {
           const i = release.empState.findIndex((s) => s.employeeId === eid);
-          if (i < 0) release.empState.push({ employeeId: eid, released: true, releasedAt: release.releasedAt });
-          else if (release.empState[i].released !== false) release.empState[i].released = true;
+          if (i < 0)
+            release.empState.push({
+              employeeId: eid,
+              released: true,
+              releasedAt: release.releasedAt,
+            });
+          else if (release.empState[i].released !== false)
+            release.empState[i].released = true;
         }
         release.released = false; // global flag retired; per-employee is now source of truth
       }
       for (const empId of employeeIds) {
         const idx = release.empState.findIndex((s) => s.employeeId === empId);
         if (idx >= 0) {
-          release.empState[idx].released = false; release.empState[idx].releasedAt = null;
+          release.empState[idx].released = false;
+          release.empState[idx].releasedAt = null;
           release.empState[idx].revertedAt = now;
           release.empState[idx].revertedBy = by;
           release.empState[idx].revertedByDetails = byDetails;
           // Reverting stage 1 must also revoke stage 2 (can't be visible if not released)
-          release.empState[idx].published = false; release.empState[idx].publishedAt = null;
+          release.empState[idx].published = false;
+          release.empState[idx].publishedAt = null;
         } else {
-          release.empState.push({ employeeId: empId, released: false, revertedAt: now, revertedBy: by, revertedByDetails: byDetails });
+          release.empState.push({
+            employeeId: empId,
+            released: false,
+            revertedAt: now,
+            revertedBy: by,
+            revertedByDetails: byDetails,
+          });
         }
       }
       release.markModified("empState");
       // Mark each reverted employee's current snapshot as reverted (keep history)
       await PayslipHistory.updateMany(
         { month, employeeId: { $in: employeeIds }, isCurrent: true },
-        { $set: { isCurrent: false, revertedAt: now, revertedBy: by, revertedByDetails: byDetails } }
+        {
+          $set: {
+            isCurrent: false,
+            revertedAt: now,
+            revertedBy: by,
+            revertedByDetails: byDetails,
+          },
+        },
       );
       release.updatedBy = by;
       logActivity(release, "REVERTED", byDetails, {
@@ -968,16 +1264,27 @@ export const unreleasePayroll = async (req, res) => {
       release.empState.forEach((s) => {
         if (s.released) {
           revertedIds.push(s.employeeId);
-          s.revertedAt = now; s.revertedBy = by; s.revertedByDetails = byDetails;
+          s.revertedAt = now;
+          s.revertedBy = by;
+          s.revertedByDetails = byDetails;
         }
-        s.released = false; s.releasedAt = null;
-        s.published = false; s.publishedAt = null;
+        s.released = false;
+        s.releasedAt = null;
+        s.published = false;
+        s.publishedAt = null;
       });
       release.markModified("empState");
       // Revert ALL current snapshots for the month (keep history)
       await PayslipHistory.updateMany(
         { month, isCurrent: true },
-        { $set: { isCurrent: false, revertedAt: now, revertedBy: by, revertedByDetails: byDetails } }
+        {
+          $set: {
+            isCurrent: false,
+            revertedAt: now,
+            revertedBy: by,
+            revertedByDetails: byDetails,
+          },
+        },
       );
       release.updatedBy = by;
       logActivity(release, "REVERTED", byDetails, {
@@ -1008,14 +1315,23 @@ export const downloadPayslip = async (req, res) => {
 
     const data = await buildPayroll(month, { employeeId });
     const emp = data.employees[0];
-    if (!emp) return res.status(404).json({ success: false, message: "Employee not found" });
+    if (!emp)
+      return res
+        .status(404)
+        .json({ success: false, message: "Employee not found" });
 
     // Employees can only download AFTER their slip is PUBLISHED (stage 2).
     // HR can download anytime. (Released alone = HR-verified, not yet visible.)
     if (!isHR && !emp.published)
-      return res.status(403).json({ success: false, message: "Payslip not available yet" });
+      return res
+        .status(403)
+        .json({ success: false, message: "Payslip not available yet" });
 
-    const pdfBuffer = await generatePayslip({ employee: emp, month, window: data.window });
+    const pdfBuffer = await generatePayslip({
+      employee: emp,
+      month,
+      window: data.window,
+    });
 
     const safeName = emp.name.replace(/\s+/g, "_");
     const fileName = `${safeName}_${employeeId}_${month}_payslip.pdf`;
@@ -1036,12 +1352,17 @@ export const getMySlip = async (req, res) => {
   try {
     const month = req.query.month || dayjs.utc().format("YYYY-MM");
     const employeeId = req.user?.employeeId;
-    if (!employeeId) return res.status(400).json({ success: false, message: "No employee context" });
+    if (!employeeId)
+      return res
+        .status(400)
+        .json({ success: false, message: "No employee context" });
 
     const data = await buildPayroll(month, { employeeId });
     const slip = data.employees[0] ?? null;
     if (!slip || !slip.published)
-      return res.status(403).json({ success: false, message: "Payslip not available yet" });
+      return res
+        .status(403)
+        .json({ success: false, message: "Payslip not available yet" });
 
     return res.status(200).json({
       success: true,
@@ -1061,13 +1382,19 @@ export const getMySlip = async (req, res) => {
 export const getMyReleasedMonths = async (req, res) => {
   try {
     const employeeId = req.user?.employeeId;
-    if (!employeeId) return res.status(400).json({ success: false, message: "No employee context" });
+    if (!employeeId)
+      return res
+        .status(400)
+        .json({ success: false, message: "No employee context" });
 
     // A month is available to this employee only if their slip is PUBLISHED
     // (stage 2). Released-but-not-published slips stay hidden from employees.
     const releases = await PayrollRelease.find({
       empState: { $elemMatch: { employeeId, published: true } },
-    }).select("month releasedAt empState").sort({ month: -1 }).lean();
+    })
+      .select("month releasedAt empState")
+      .sort({ month: -1 })
+      .lean();
 
     const months = releases
       .filter((r) => {
@@ -1076,7 +1403,10 @@ export const getMyReleasedMonths = async (req, res) => {
       })
       .map((r) => {
         const st = (r.empState ?? []).find((s) => s.employeeId === employeeId);
-        return { month: r.month, releasedAt: st?.publishedAt ?? st?.releasedAt ?? r.releasedAt };
+        return {
+          month: r.month,
+          releasedAt: st?.publishedAt ?? st?.releasedAt ?? r.releasedAt,
+        };
       });
 
     return res.status(200).json({ success: true, months });
@@ -1099,14 +1429,22 @@ export const downloadMonthViolationReport = async (req, res) => {
       return res.status(403).json({ success: false, message: "Access denied" });
 
     const release = await getRelease(month);
-    const empSt = (release.empState ?? []).find((s) => s.employeeId === employeeId);
+    const empSt = (release.empState ?? []).find(
+      (s) => s.employeeId === employeeId,
+    );
     const empPublished = !!empSt?.published;
     if (!isHR && !empPublished)
-      return res.status(403).json({ success: false, message: "Not available yet" });
+      return res
+        .status(403)
+        .json({ success: false, message: "Not available yet" });
 
     // If a current frozen snapshot exists, serve the FROZEN violation data so
     // the report stays identical to release time. Otherwise compute live.
-    const snap = await PayslipHistory.findOne({ month, employeeId, isCurrent: true }).lean();
+    const snap = await PayslipHistory.findOne({
+      month,
+      employeeId,
+      isCurrent: true,
+    }).lean();
     let reportPayload;
     if (snap?.violationSnapshot?.employee) {
       const vs = snap.violationSnapshot;
@@ -1120,18 +1458,36 @@ export const downloadMonthViolationReport = async (req, res) => {
       };
     } else {
       const v = await computeSalaryViolations({ month, employeeId });
-      const employee = v.byEmployee.find((e) => e.employeeId === employeeId) ?? {
-        employeeId, name: employeeId, designation: "", department: "",
-        lateCount: 0, earlyLogoutCount: 0, breakViolationCount: 0,
-        missedClockOutCount: 0, notMarkedCount: 0, totalViolationDays: 0, totalViolations: 0,
+      const employee = v.byEmployee.find(
+        (e) => e.employeeId === employeeId,
+      ) ?? {
+        employeeId,
+        name: employeeId,
+        designation: "",
+        department: "",
+        lateCount: 0,
+        earlyLogoutCount: 0,
+        breakViolationCount: 0,
+        missedClockOutCount: 0,
+        notMarkedCount: 0,
+        totalViolationDays: 0,
+        totalViolations: 0,
         days: [],
       };
       const manualViolations = (empSt?.manualViolations ?? []).map((mv) => ({
-        message: mv.message, date: mv.date, dayCost: mv.dayCost,
+        message: mv.message,
+        date: mv.date,
+        dayCost: mv.dayCost,
       }));
       reportPayload = {
-        employee, manualViolations,
-        cycle: { label: v.windowInfo?.label ?? month, startDate: v.windowInfo?.startDate, endDate: v.windowInfo?.endDate, startDay: v.startDay },
+        employee,
+        manualViolations,
+        cycle: {
+          label: v.windowInfo?.label ?? month,
+          startDate: v.windowInfo?.startDate,
+          endDate: v.windowInfo?.endDate,
+          startDay: v.startDay,
+        },
         officeTiming: v.officeTiming,
         gracePolicy: v.gracePolicy,
         meta: {},
@@ -1152,8 +1508,6 @@ export const downloadMonthViolationReport = async (req, res) => {
   }
 };
 
-
-
 // ─── GET /api/payroll/report-employees?month=YYYY-MM&mode=released|overall ────
 // HR/Admin — list employees for the report picker.
 //   mode=released (default) → only employees whose slip is released
@@ -1164,7 +1518,10 @@ export const getReportEmployees = async (req, res) => {
     const mode = req.query.mode === "overall" ? "overall" : "released";
     const data = await buildPayroll(month);
 
-    const source = mode === "overall" ? data.employees : data.employees.filter((e) => e.released);
+    const source =
+      mode === "overall"
+        ? data.employees
+        : data.employees.filter((e) => e.released);
 
     const employees = source.map((e) => ({
       employeeId: e.employeeId,
@@ -1175,7 +1532,9 @@ export const getReportEmployees = async (req, res) => {
       released: !!e.released,
     }));
 
-    return res.status(200).json({ success: true, month, mode, employees, total: employees.length });
+    return res
+      .status(200)
+      .json({ success: true, month, mode, employees, total: employees.length });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
@@ -1190,18 +1549,31 @@ export const getReportEmployees = async (req, res) => {
 //   - employeeIds omitted/empty → all employees in scope for the chosen reportType
 export const generatePayrollReport = async (req, res) => {
   try {
-    const { month, format = "excel", fields = [], employeeIds, reportType = "released" } = req.body;
-    if (!month) return res.status(400).json({ success: false, message: "month required" });
+    const {
+      month,
+      format = "excel",
+      fields = [],
+      employeeIds,
+      reportType = "released",
+    } = req.body;
+    if (!month)
+      return res
+        .status(400)
+        .json({ success: false, message: "month required" });
     if (!Array.isArray(fields) || fields.length === 0)
-      return res.status(400).json({ success: false, message: "Select at least one field" });
+      return res
+        .status(400)
+        .json({ success: false, message: "Select at least one field" });
 
-    const { generatePayrollExcel, generatePayrollPDF } = await import("../services/Payrollreportservice.js");
+    const { generatePayrollExcel, generatePayrollPDF } =
+      await import("../services/Payrollreportservice.js");
 
     const data = await buildPayroll(month);
 
-    let employees = reportType === "overall"
-      ? data.employees
-      : data.employees.filter((e) => e.released); // RELEASED ONLY
+    let employees =
+      reportType === "overall"
+        ? data.employees
+        : data.employees.filter((e) => e.released); // RELEASED ONLY
 
     if (Array.isArray(employeeIds) && employeeIds.length > 0) {
       const set = new Set(employeeIds);
@@ -1211,7 +1583,10 @@ export const generatePayrollReport = async (req, res) => {
     if (employees.length === 0)
       return res.status(404).json({
         success: false,
-        message: reportType === "overall" ? "No employees found for this selection" : "No released slips found for this selection",
+        message:
+          reportType === "overall"
+            ? "No employees found for this selection"
+            : "No released slips found for this selection",
       });
 
     // Tag each row with a human-readable status. In "overall" mode this is
@@ -1224,17 +1599,36 @@ export const generatePayrollReport = async (req, res) => {
 
     const safeMonth = month;
     if (format === "pdf") {
-      const buf = await generatePayrollPDF({ employees, fieldKeys: fields, month, reportType });
+      const buf = await generatePayrollPDF({
+        employees,
+        fieldKeys: fields,
+        month,
+        reportType,
+      });
       res.setHeader("Content-Type", "application/pdf");
-      res.setHeader("Content-Disposition", `attachment; filename="payroll_report_${safeMonth}.pdf"`);
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="payroll_report_${safeMonth}.pdf"`,
+      );
       res.setHeader("Content-Length", buf.length);
       return res.send(buf);
     }
 
     // default excel
-    const buf = await generatePayrollExcel({ employees, fieldKeys: fields, month, reportType });
-    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-    res.setHeader("Content-Disposition", `attachment; filename="payroll_report_${safeMonth}.xlsx"`);
+    const buf = await generatePayrollExcel({
+      employees,
+      fieldKeys: fields,
+      month,
+      reportType,
+    });
+    res.setHeader(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    );
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="payroll_report_${safeMonth}.xlsx"`,
+    );
     res.setHeader("Content-Length", buf.length);
     return res.send(buf);
   } catch (err) {
@@ -1253,21 +1647,28 @@ export const getPayrollActivityLog = async (req, res) => {
     const month = req.query.month || dayjs.utc().format("YYYY-MM");
     const { employeeId } = req.query;
 
-    const release = await PayrollRelease.findOne({ month }).select("activityLog").lean();
+    const release = await PayrollRelease.findOne({ month })
+      .select("activityLog")
+      .lean();
     let entries = release?.activityLog ?? [];
 
     if (employeeId) {
       entries = entries.filter(
         (e) =>
           e.employeeId === employeeId ||
-          (Array.isArray(e.employeeIds) && e.employeeIds.includes(employeeId))
+          (Array.isArray(e.employeeIds) && e.employeeIds.includes(employeeId)),
       );
     }
 
     // Newest first
     entries = [...entries].sort((a, b) => new Date(b.at) - new Date(a.at));
 
-    return res.status(200).json({ success: true, month, total: entries.length, activities: entries });
+    return res.status(200).json({
+      success: true,
+      month,
+      total: entries.length,
+      activities: entries,
+    });
   } catch (err) {
     console.error("getPayrollActivityLog Error:", err);
     return res.status(500).json({ success: false, message: err.message });
@@ -1279,10 +1680,15 @@ export const getPayrollActivityLog = async (req, res) => {
 export const getEmployeePayslipHistory = async (req, res) => {
   try {
     const { month, employeeId } = req.query;
-    if (!employeeId) return res.status(400).json({ success: false, message: "employeeId required" });
+    if (!employeeId)
+      return res
+        .status(400)
+        .json({ success: false, message: "employeeId required" });
     const q = { employeeId };
     if (month) q.month = month;
-    const history = await PayslipHistory.find(q).sort({ month: -1, version: -1 }).lean();
+    const history = await PayslipHistory.find(q)
+      .sort({ month: -1, version: -1 })
+      .lean();
     const versions = history.map((h) => ({
       id: String(h._id),
       month: h.month,
@@ -1310,8 +1716,13 @@ export const getEmployeePayslipHistory = async (req, res) => {
 export const getMonthPayslipHistory = async (req, res) => {
   try {
     const month = req.query.month;
-    if (!month) return res.status(400).json({ success: false, message: "month required" });
-    const all = await PayslipHistory.find({ month }).sort({ employeeId: 1, version: -1 }).lean();
+    if (!month)
+      return res
+        .status(400)
+        .json({ success: false, message: "month required" });
+    const all = await PayslipHistory.find({ month })
+      .sort({ employeeId: 1, version: -1 })
+      .lean();
 
     // Group by employee
     const byEmp = {};
@@ -1339,7 +1750,8 @@ export const getMonthPayslipHistory = async (req, res) => {
     });
 
     return res.status(200).json({
-      success: true, month,
+      success: true,
+      month,
       totalEmployees: employees.length,
       totalSnapshots: all.length,
       employees,
@@ -1355,9 +1767,15 @@ export const downloadHistoricalPayslip = async (req, res) => {
   try {
     const { historyId } = req.params;
     const h = await PayslipHistory.findById(historyId).lean();
-    if (!h) return res.status(404).json({ success: false, message: "Version not found" });
+    if (!h)
+      return res
+        .status(404)
+        .json({ success: false, message: "Version not found" });
 
-    const pdfBuffer = await generatePayslip({ employee: h.snapshot, month: h.month });
+    const pdfBuffer = await generatePayslip({
+      employee: h.snapshot,
+      month: h.month,
+    });
     const safeName = (h.snapshot?.name ?? h.employeeId).replace(/\s+/g, "_");
     const fileName = `${safeName}_${h.employeeId}_${h.month}_v${h.version}_payslip.pdf`;
     res.setHeader("Content-Type", "application/pdf");
@@ -1376,11 +1794,17 @@ export const downloadHistoricalViolationReport = async (req, res) => {
   try {
     const { historyId } = req.params;
     const h = await PayslipHistory.findById(historyId).lean();
-    if (!h) return res.status(404).json({ success: false, message: "Version not found" });
+    if (!h)
+      return res
+        .status(404)
+        .json({ success: false, message: "Version not found" });
 
     const vs = h.violationSnapshot;
     if (!vs || !vs.employee)
-      return res.status(404).json({ success: false, message: "No violation data for this version" });
+      return res.status(404).json({
+        success: false,
+        message: "No violation data for this version",
+      });
 
     const pdfBuffer = await generateSalaryViolationReport({
       employee: vs.employee,
@@ -1408,7 +1832,10 @@ export const downloadHistoricalViolationReport = async (req, res) => {
 // read from or saved to the employee / payroll records).
 //   ?preview=1  → returns the computed figures as JSON instead of the PDF
 const directSlipSchema = Joi.object({
-  month: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])$/).required().messages({ "string.pattern.base": "Month must be YYYY-MM" }),
+  month: Joi.string()
+    .pattern(/^\d{4}-(0[1-9]|1[0-2])$/)
+    .required()
+    .messages({ "string.pattern.base": "Month must be YYYY-MM" }),
   employeeId: Joi.string().trim().max(30).required(),
   name: Joi.string().trim().max(100).required(),
   designation: Joi.string().trim().max(100).allow("").default(""),
@@ -1420,21 +1847,41 @@ const directSlipSchema = Joi.object({
   pan: Joi.string().trim().uppercase().max(15).allow("").default(""),
   uanNo: Joi.string().trim().max(20).allow("").default(""),
   annualCtc: Joi.number().positive().max(1e9).required(),
-  lopDays: Joi.number().min(0).max(STANDARD_DAYS).default(0),
+  // lopDays: Joi.number().min(0).max(STANDARD_DAYS).default(0),
+  lopDays: Joi.number().min(0).max(31).default(0),
   noPf: Joi.boolean().default(false),
-  deductions: Joi.array().items(Joi.object({
-    label: Joi.string().trim().max(30).required(),
-    amount: Joi.number().positive().max(1e9).required(),
-  })).max(8).default([]),
+  deductions: Joi.array()
+    .items(
+      Joi.object({
+        label: Joi.string().trim().max(30).required(),
+        amount: Joi.number().positive().max(1e9).required(),
+      }),
+    )
+    .max(8)
+    .default([]),
 }).options({ stripUnknown: true });
 
 export const generateDirectPayslip = async (req, res) => {
   try {
-    const { error, value } = directSlipSchema.validate(req.body || {}, { abortEarly: false });
+    const { error, value } = directSlipSchema.validate(req.body || {}, {
+      abortEarly: false,
+    });
     if (error) {
-      return res.status(400).json({ success: false, message: error.details.map((d) => d.message.replace(/"/g, "")).join(", ") });
+      return res.status(400).json({
+        success: false,
+        message: error.details
+          .map((d) => d.message.replace(/"/g, ""))
+          .join(", "),
+      });
     }
-    const { month, annualCtc, lopDays, noPf, deductions: manual, ...meta } = value;
+    const {
+      month,
+      annualCtc,
+      lopDays,
+      noPf,
+      deductions: manual,
+      ...meta
+    } = value;
     const r2 = (n) => Math.round(n * 100) / 100;
 
     const ctcMonthly = annualCtc / 12;
@@ -1442,11 +1889,30 @@ export const generateDirectPayslip = async (req, res) => {
     if (noPf) {
       // No PF / gratuity carve-out: earnings add up to the full monthly CTC
       // (special allowance absorbs the amount that would have gone to PF + gratuity).
-      const others = breakdown.basic + breakdown.hra + breakdown.conveyance + breakdown.medical + breakdown.lta + breakdown.performance;
+      const others =
+        breakdown.basic +
+        breakdown.hra +
+        breakdown.conveyance +
+        breakdown.medical +
+        breakdown.lta +
+        breakdown.performance;
       breakdown.special = r2(ctcMonthly - others);
       breakdown.totalEarnings = r2(ctcMonthly);
     }
-    const pay = computeWorkedDaysAndPay({ breakdown, lopDays, standardDays: STANDARD_DAYS });
+    // const pay = computeWorkedDaysAndPay({ breakdown, lopDays, standardDays: STANDARD_DAYS });
+    const cycleStartDay = await getSalaryCycleStartDay();
+    const [wy, wm] = month.split("-").map(Number);
+    const cycleWin = computeCycleWindow(
+      cycleStartDay,
+      0,
+      new Date(wy, wm - 1, Math.max(1, cycleStartDay - 1)),
+    );
+    const stdDays = daysInWindow(cycleWin.startDate, cycleWin.endDate);
+    const pay = computeWorkedDaysAndPay({
+      breakdown,
+      lopDays,
+      standardDays: stdDays,
+    });
     if (noPf) {
       pay.deductions = { pfEmployee: 0, pfEmployer: 0, gratuity: 0 };
       pay.totalDeduction = 0;
@@ -1454,7 +1920,10 @@ export const generateDirectPayslip = async (req, res) => {
     }
     const manualTotal = r2(manual.reduce((s, d) => s + d.amount, 0));
     if (manualTotal > pay.netSalary) {
-      return res.status(400).json({ success: false, message: `Manual deductions (${manualTotal}) exceed the net salary (${pay.netSalary})` });
+      return res.status(400).json({
+        success: false,
+        message: `Manual deductions (${manualTotal}) exceed the net salary (${pay.netSalary})`,
+      });
     }
     pay.noPf = noPf;
     pay.manualDeductions = manual;

@@ -1,4 +1,3 @@
-
 // Page-level access control for HR users (managed by the Admin).
 // A page key is the portal route path of the sidebar tab, e.g. "/payrollmanagement".
 // Keep in sync with kh/src/Constants/pageAccess.ts.
@@ -11,15 +10,44 @@ export const PAGE_CATALOG = [
   { key: "/identitycard", label: "Identity Card", group: "People" },
   { key: "/seatallotments", label: "Seat Allotment", group: "People" },
   // Letters
-  { key: "/appointment-letters", label: "Appointment Letters", group: "Letters" },
-  { key: "/experiencelettermanagement", label: "Exp/Relieving Letters", group: "Letters" },
+  {
+    key: "/appointment-letters",
+    label: "Appointment Letters",
+    group: "Letters",
+  },
+  {
+    key: "/experiencelettermanagement",
+    label: "Exp/Relieving Letters",
+    group: "Letters",
+  },
   { key: "/appraisals", label: "Appraisals", group: "Letters" },
+  { key: "/annexure", label: "Annexure", group: "Letters" },
   // Attendance & Leave
-  { key: "/attendancemanagement", label: "Attendance", group: "Attendance & Leave" },
-  { key: "/leavemanagement", label: "Leave Management", group: "Attendance & Leave" },
-  { key: "/permissions-management", label: "Permissions", group: "Attendance & Leave" },
-  { key: "/holiday-management", label: "Holidays", group: "Attendance & Leave" },
-  { key: "/officetimings", label: "Office Timings", group: "Attendance & Leave" },
+  {
+    key: "/attendancemanagement",
+    label: "Attendance",
+    group: "Attendance & Leave",
+  },
+  {
+    key: "/leavemanagement",
+    label: "Leave Management",
+    group: "Attendance & Leave",
+  },
+  {
+    key: "/permissions-management",
+    label: "Permissions",
+    group: "Attendance & Leave",
+  },
+  {
+    key: "/holiday-management",
+    label: "Holidays",
+    group: "Attendance & Leave",
+  },
+  {
+    key: "/officetimings",
+    label: "Office Timings",
+    group: "Attendance & Leave",
+  },
   { key: "/leave-policy", label: "Leave Policy", group: "Attendance & Leave" },
   // Payroll
   { key: "/payrollmanagement", label: "Payroll Management", group: "Payroll" },
@@ -42,6 +70,7 @@ export const PAGE_KEYS = new Set(PAGE_CATALOG.map((p) => p.key));
 // keep working for every page that needs them.
 const API_PAGE_MAP = [
   ["/api/payslips", "/payrollmanagement"],
+  ["/api/annexures", "/annexure"],
   ["/api/announcements", "/announcements"],
   ["/api/data-updates", "/data-update-access"],
 ];
