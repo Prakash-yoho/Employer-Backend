@@ -12,10 +12,10 @@ import mongoose from "mongoose";
 const breakGraceSchema = new mongoose.Schema(
   {
     MORNING: { type: Number, default: 0, min: 0 },
-    LUNCH:   { type: Number, default: 0, min: 0 },
+    LUNCH: { type: Number, default: 0, min: 0 },
     EVENING: { type: Number, default: 0, min: 0 },
   },
-  { _id: false }
+  { _id: false },
 );
 
 const violationGracePolicySchema = new mongoose.Schema(
@@ -43,9 +43,17 @@ const violationGracePolicySchema = new mongoose.Schema(
     // approved leave). HR-configurable. Default 2 = previous fixed behaviour.
     notMarkedDeductionDays: { type: Number, default: 2, min: 0, max: 10 },
 
+    // First N violations (late / early logout / break / missed clock-out) per
+    // salary cycle are WARNINGS only - no salary cut. From the (N+1)th onward
+    // each costs `violationDayCost`. NOT_MARKED days never use this quota.
+    maxWarningsPerCycle: { type: Number, default: 5, min: 0, max: 20 },
+    
     updatedBy: { type: String, default: null },
   },
-  { timestamps: true }
+  { timestamps: true },
 );
 
-export default mongoose.model("ViolationGracePolicy", violationGracePolicySchema);
+export default mongoose.model(
+  "ViolationGracePolicy",
+  violationGracePolicySchema,
+);

@@ -2,7 +2,10 @@ import Employee from "../model/Employee.js";
 import Leave from "../model/Leave.js";
 import PayrollRelease from "../model/Payrollrelease.js";
 import PayslipHistory from "../model/Paysliphistory.js";
-import { computeSalaryViolations } from "./Violationgracepolicycontroller.js";
+import {
+  computeSalaryViolations,
+  computeViolationDeduction,
+} from "./Violationgracepolicycontroller.js";
 import {
   computeCycleWindow,
   getSalaryCycleStartDay,
@@ -294,8 +297,9 @@ async function buildPayroll(
       : (emp.bankDetails ?? {});
 
     const empViol = byEmp[emp.employeeId];
-    const allDays = empViol?.days ?? [];
-
+    // const allDays = empViol?.days ?? [];
+    // Copy each day so the warnings re-run below never changes the cached scan
+    const allDays = (empViol?.days ?? []).map((d) => ({ ...d }));
     // Apply skips
     const empSkips = skipMap[emp.employeeId] ?? new Set();
     const activeDays = allDays.filter((d) => {
@@ -304,20 +308,44 @@ async function buildPayroll(
     });
 
     // Recount from active (non-skipped) violations
-    let notMarkedDays = 0;
-    let otherViolationCount = 0;
-    for (const d of activeDays) {
-      if (d.isNotMarked) {
-        notMarkedDays += 1;
-      } else {
-        // Each non-not-marked violation TYPE on the day counts 0.5
-        if (d.isLate) otherViolationCount += 1;
-        if (d.isEarlyLogout) otherViolationCount += 1;
-        if (d.hasBreakViolation)
-          otherViolationCount += d.breakViolations.length;
-        if (d.isMissedClockOut) otherViolationCount += 1;
+    // let notMarkedDays = 0;
+    // let otherViolationCount = 0;
+    // for (const d of activeDays) {
+    //   if (d.isNotMarked) {
+    //     notMarkedDays += 1;
+    //   } else {
+    //     // Each non-not-marked violation TYPE on the day counts 0.5
+    //     if (d.isLate) otherViolationCount += 1;
+    //     if (d.isEarlyLogout) otherViolationCount += 1;
+    //     if (d.hasBreakViolation)
+    //       otherViolationCount += d.breakViolations.length;
+    //     if (d.isMissedClockOut) otherViolationCount += 1;
+    //   }
+    // }
+    // Re-run the warnings rule over ONLY the non-skipped violations, so a
+    // skipped violation frees its warning slot (the next one becomes a warning).
+    const gp = v.gracePolicy ?? {};
+    const reSummary = computeViolationDeduction(activeDays, {
+      maxWarnings: gp.maxWarningsPerCycle ?? 5,
+      notMarkedDeductionDays: gp.notMarkedDeductionDays ?? 2,
+      violationDayCost: gp.violationDayCost ?? 0.5,
+    });
+    // Skipped days cost nothing and use no warning slot
+    for (const d of allDays) {
+      if (skipAll || empSkips.has(violationId(d))) {
+        d.violationEvents = (d.violationEvents ?? []).map((ev) => ({
+          ...ev,
+          isWarning: false,
+        }));
+        d.dayDeductionDays = 0;
+        d.hasAnyWarning = false;
+        d.isFullyWarning = false;
       }
     }
+
+    // Salary days to cut = only the violations beyond the free-warning quota
+    let autoDeductionDays = 0;
+    for (const d of activeDays) autoDeductionDays += d.dayDeductionDays ?? 0;
 
     const lopDays = lopDaysMap.get(emp.employeeId) ?? 0;
 
@@ -353,13 +381,14 @@ async function buildPayroll(
       pay = computeWorkedDaysAndPay({
         breakdown,
         lopDays,
-        notMarkedDays,
-        otherViolationCount,
-        extraViolationDayCost: manualViolationDayCost, // manual violations add here
+        notMarkedDays: 0,
+        otherViolationCount: 0,
+        // Already-costed days from the warnings engine + HR manual violations
+        extraViolationDayCost: autoDeductionDays + manualViolationDayCost,
         // standardDays: STANDARD_DAYS,
         standardDays: STD_DAYS,
-        notMarkedDayCost: v.gracePolicy?.notMarkedDeductionDays ?? 2,
-        perViolationDayCost: v.gracePolicy?.violationDayCost ?? 0.5,
+        // notMarkedDayCost: v.gracePolicy?.notMarkedDeductionDays ?? 2,
+        // perViolationDayCost: v.gracePolicy?.violationDayCost ?? 0.5,
       });
     }
 
@@ -411,7 +440,7 @@ async function buildPayroll(
         breakViolations: d.breakViolations,
         isMissedClockOut: d.isMissedClockOut,
         isNotMarked: d.isNotMarked,
-        // Salary days this entry deducts (uses HR's violation-policy settings)
+        // Salary days this entry would cost WITHOUT the free-warning quota
         dayCost: d.isNotMarked
           ? (v.gracePolicy?.notMarkedDeductionDays ?? 2)
           : ((d.isLate ? 1 : 0) +
@@ -419,9 +448,20 @@ async function buildPayroll(
               (d.hasBreakViolation ? (d.breakViolations?.length ?? 0) : 0) +
               (d.isMissedClockOut ? 1 : 0)) *
             (v.gracePolicy?.violationDayCost ?? 0.5),
-        skipped: skipAll ? true : empSkips.has(violationId(d)),
+       skipped: skipAll ? true : empSkips.has(violationId(d)),
+        // Warnings rule results (days actually cut / warning flags)
+        violationEvents: d.violationEvents ?? [],
+        dayDeductionDays: d.dayDeductionDays ?? 0,
+        hasAnyWarning: d.hasAnyWarning ?? false,
+        isFullyWarning: d.isFullyWarning ?? false,
       })),
-      activeViolationCount: activeDays.length,
+      violationSummary: {
+        warningCount: reSummary.warningCount,
+        maxWarnings: reSummary.maxWarnings,
+        deductibleCount: reSummary.deductibleCount,
+        autoDeductionDays: +autoDeductionDays.toFixed(2),
+      },
+      activeViolationCount: activeDays.length,  
       totalViolationCount: allDays.length,
       hasViolations: allDays.length > 0 || manualViolations.length > 0,
 
