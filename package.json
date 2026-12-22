@@ -21,10 +21,10 @@
 	},
 	"homepage": "https://github.com/Prakash-yoho/Jobportal-Backend#readme",
 	"dependencies": {
+		"archiver": "^7.0.1",
 		"@aws-sdk/client-s3": "^3.943.0",
 		"@aws-sdk/s3-request-presigner": "^3.943.0",
 		"@getbrevo/brevo": "^3.0.1",
-		"archiver": "^5.3.2",
 		"bcryptjs": "^3.0.3",
 		"cors": "^2.8.5",
 		"dayjs": "^1.11.20",
