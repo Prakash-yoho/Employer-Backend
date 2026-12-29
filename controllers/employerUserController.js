@@ -794,7 +794,8 @@ import { PAGE_CATALOG, PAGE_KEYS } from '../utils/pageAccess.js';
 // GET /api/employer/access/users  (admin) – HR users with their page access
 export const listHrPageAccess = async (req, res) => {
     try {
-        const users = await EmployerUser.find({ role: 'EMPLOYER_HR' })
+        // const users = await EmployerUser.find({ role: 'EMPLOYER_HR' })
+        const users = await EmployerUser.find({ role: 'EMPLOYER_HR', isActive: { $ne: false } })
             .select('firstName lastName email isActive pageAccess')
             .sort({ firstName: 1 })
             .lean();
