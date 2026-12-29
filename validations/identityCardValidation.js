@@ -6,5 +6,6 @@ export const idCardReportQuerySchema = Joi.object({
         .messages({ 'date.min': 'endDate must be on or after startDate' }),
     status: Joi.string().valid('all', 'active', 'expired', 'not_generated').default('all'),
     department: Joi.string().trim().allow('', null).optional(),
+    search: Joi.string().trim().max(100).allow('', null).optional(),
     employeeIds: Joi.string().trim().allow('', null).optional(),
 });

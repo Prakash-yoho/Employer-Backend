@@ -4,6 +4,7 @@
 import fs from 'fs';
 import path from 'path';
 import dayjs from 'dayjs';
+import { getDisplayName } from './displayName.js';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -97,7 +98,7 @@ export const drawCardFront = (doc, f, { employee, photoBuffer }) => {
     }
 
     // Circular photo with dark ring
-    const cx = ID_CARD_W / 2, cy = 116.5, r = 36.5;
+    const cx = ID_CARD_W / 2, cy = 117, r = 43;
     doc.save();
     doc.circle(cx, cy, r).clip();
     doc.rect(cx - r, cy - r, r * 2, r * 2).fill('#FFFFFF');
@@ -109,13 +110,13 @@ export const drawCardFront = (doc, f, { employee, photoBuffer }) => {
         } catch (e) { /* unreadable photo — leave the white circle */ }
     }
     doc.restore();
-    doc.circle(cx, cy, r).lineWidth(1.3).strokeColor('#0D2E3B').stroke();
+    doc.circle(cx, cy, r).lineWidth(1.5).strokeColor('#0D2E3B').stroke();
 
     // Name + employee ID
-    const fullName = `${employee.firstName || ''} ${employee.lastName || ''}`.replace(/\s+/g, ' ').trim();
+    const fullName = getDisplayName(employee); // name as per Aadhaar, else first + last name
     const nameSize = fitSize(doc, f.nameBold, fullName, ID_CARD_W - 16, 10, 6.5);
-    centeredLine(doc, fullName, f.nameBold, nameSize, 162, INK);
-    centeredLine(doc, `Emp ID: ${employee.employeeId || ''}`, f.nameRegular, 8.6, 177, INK);
+    centeredLine(doc, fullName, f.nameBold, nameSize, 173, INK);
+    centeredLine(doc, `Emp ID: ${employee.employeeId || ''}`, f.nameBold, 8.6, 188, INK);
 };
 
 export const drawCardBack = (doc, f, { employee, qrBuffer }) => {

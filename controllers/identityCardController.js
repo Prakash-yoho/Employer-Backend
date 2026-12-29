@@ -431,7 +431,7 @@ const buildReportFilter = (query) => {
     const { error, value } = idCardReportQuerySchema.validate(query);
     if (error) return { error: error.details.map(d => d.message).join(', ') };
 
-    const { startDate, endDate, status, department } = value;
+    const { startDate, endDate, status, department, search } = value;
     const filter = {};
 
     if (startDate || endDate) {
@@ -446,6 +446,23 @@ const buildReportFilter = (query) => {
 
     if (department) {
         filter.department = { $regex: department, $options: 'i' };
+    }
+
+    // Free-text search: name (incl. name as per Aadhaar), employee ID, department, designation, email, mobile
+    if (search) {
+        const rx = { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+        const terms = search.split(/\s+/).filter(Boolean);
+        const fullName = terms.length > 1
+            ? [{ $and: terms.map(t => ({ $or: [
+                { firstName: { $regex: t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
+                { lastName: { $regex: t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
+            ] })) }]
+            : [];
+        filter.$or = [
+            { firstName: rx }, { lastName: rx }, { nameAsPerAadhaar: rx }, { employeeId: rx },
+            { department: rx }, { designation: rx }, { officialEmail: rx }, { personalMobile: rx },
+            ...fullName,
+        ];
     }
 
     return { filter, status };
@@ -670,13 +687,15 @@ export const exportIdCardsPdf = async (req, res) => {
             rows = rows.filter(r => idSet.has(String(r._id)));
         }
 
-        // Only cards that are actually issued, valid, and have a photo can be printed
-        const printable = rows.filter(r => r.cardStatus === 'active' && r.hasPassportPhoto);
+        // A passport photo on file is enough to print a card (generated/active status is not required)
+        const printable = rows.filter(r => r.hasPassportPhoto);
 
         if (printable.length === 0) {
             return res.status(400).json({
                 success: false,
-                message: 'No printable cards found. Cards must be Active with a passport photo on file.'
+                message: rows.length
+                    ? 'No printable cards found. The selected employee(s) have no passport photo uploaded in Documents.'
+                    : 'No employees found for the selected filter.'
             });
         }
 
@@ -696,7 +715,7 @@ export const exportIdCardsPdf = async (req, res) => {
 
         for (const row of printable) {
             const employee = await Employee.findById(row._id)
-                .select('firstName lastName employeeId doj dateOfBirth bloodGroup idCard');
+                .select('firstName lastName nameAsPerAadhaar employeeId doj dateOfBirth bloodGroup idCard');
             const document = await Document.findOne({ employee: row._id }).select('passportPhoto');
 
             let photoBuffer = null;
