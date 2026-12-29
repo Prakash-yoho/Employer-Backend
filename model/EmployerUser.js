@@ -38,6 +38,13 @@ const employerUserSchema = new mongoose.Schema(
             type: Boolean,
             default: true
         },
+        // Admin-managed page access for HR users.
+        // restricted=false (default) -> full access, exactly as before.
+        // restricted=true            -> only the page keys listed in `pages`.
+        pageAccess: {
+            restricted: { type: Boolean, default: false },
+            pages: { type: [String], default: [] },
+        },
         // Cached login-activity fields (source of truth is the LoginHistory collection)
         loginStatus: {
             type: String,

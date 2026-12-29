@@ -4,7 +4,10 @@ import Employee from "../model/Employee.js";
 import OfficeTiming from "../model/Officetiming.js";
 import Holiday from "../model/Holiday.js";
 import Leave from "../model/Leave.js";
-import { computeCycleWindow, getSalaryCycleStartDay } from "../utils/Salarycyclehelper.js";
+import {
+  computeCycleWindow,
+  getSalaryCycleStartDay,
+} from "../utils/Salarycyclehelper.js";
 import { hhmmToMinutes, timeStrToMinutes } from "./Officetimingcontroller.js";
 import { generateSalaryViolationReport } from "../services/Salaryviolationreportservice.js";
 import dayjs from "dayjs";
@@ -39,10 +42,16 @@ async function getOfficeTiming() {
  *
  * Mutates `dayRecords` in place.
  */
-async function detectNotMarkedDays({ dayRecords, windowStart, windowEnd, employeeId, logs }) {
+async function detectNotMarkedDays({
+  dayRecords,
+  windowStart,
+  windowEnd,
+  employeeId,
+  logs,
+}) {
   if (!windowStart || !windowEnd) return;
 
-  const todayStr = getNow().date;   // true server date (IST), not system clock
+  const todayStr = getNow().date; // true server date (IST), not system clock
 
   // Cap the scan at today — never flag future days
   const scanEnd = windowEnd > todayStr ? todayStr : windowEnd;
@@ -72,7 +81,9 @@ async function detectNotMarkedDays({ dayRecords, windowStart, windowEnd, employe
   years.add(Number(windowStart.slice(0, 4)));
   years.add(Number(scanEnd.slice(0, 4)));
   const holidayDocs = await Holiday.find({ year: { $in: [...years] } }).lean();
-  const holidaySet = new Set(holidayDocs.map((h) => dayjs.utc(h.date).format("YYYY-MM-DD")));
+  const holidaySet = new Set(
+    holidayDocs.map((h) => dayjs.utc(h.date).format("YYYY-MM-DD")),
+  );
 
   // ── Attendance dates already present, keyed by employee ──
   // (logs only contains the scoped set already; build a set of "emp|date")
@@ -84,8 +95,10 @@ async function detectNotMarkedDays({ dayRecords, windowStart, windowEnd, employe
     employeeId: { $in: empIds },
     status: "APPROVED",
     startDate: { $lte: dayjs.utc(scanEnd).endOf("day").toDate() },
-    endDate:   { $gte: dayjs.utc(windowStart).startOf("day").toDate() },
-  }).select("employeeId startDate endDate").lean();
+    endDate: { $gte: dayjs.utc(windowStart).startOf("day").toDate() },
+  })
+    .select("employeeId startDate endDate")
+    .lean();
 
   // Build a set of "emp|date" covered by leave
   const leaveSet = new Set();
@@ -101,7 +114,7 @@ async function detectNotMarkedDays({ dayRecords, windowStart, windowEnd, employe
   // ── Walk each working day in the window for each employee ──
   for (const emp of employees) {
     let cursor = new Date(windowStart + "T00:00:00Z");
-    const end  = new Date(scanEnd + "T00:00:00Z");
+    const end = new Date(scanEnd + "T00:00:00Z");
 
     while (cursor <= end) {
       const dateStr = cursor.toISOString().split("T")[0];
@@ -118,18 +131,21 @@ async function detectNotMarkedDays({ dayRecords, windowStart, windowEnd, employe
         !leaveSet.has(key)
       ) {
         dayRecords.push({
-          _id:        `notmarked-${emp.employeeId}-${dateStr}`,
+          _id: `notmarked-${emp.employeeId}-${dateStr}`,
           employeeId: emp.employeeId,
-          name:       `${emp.firstName} ${emp.lastName}`,
+          name: `${emp.firstName} ${emp.lastName}`,
           designation: emp.designation ?? "",
-          department:  emp.department  ?? "",
-          avatar:      emp.avatar      ?? null,
-          date:        dateStr,
-          clockIn:     null,
-          clockOut:    null,
-          isLate: false, lateByMinutes: null,
-          isEarlyLogout: false, earlyByMinutes: null,
-          hasBreakViolation: false, breakViolations: [],
+          department: emp.department ?? "",
+          avatar: emp.avatar ?? null,
+          date: dateStr,
+          clockIn: null,
+          clockOut: null,
+          isLate: false,
+          lateByMinutes: null,
+          isEarlyLogout: false,
+          earlyByMinutes: null,
+          hasBreakViolation: false,
+          breakViolations: [],
           isMissedClockOut: false,
           isNotMarked: true,
         });
@@ -140,6 +156,89 @@ async function detectNotMarkedDays({ dayRecords, windowStart, windowEnd, employe
   }
 }
 
+/**
+ * computeViolationDeduction(days, config)
+ * Warnings rule for ONE employee, ONE salary cycle:
+ *  - LATE / EARLY_LOGOUT / BREAK / MISSED_CLOCKOUT: first `maxWarnings` events
+ *    are warnings only (cost 0). From the next, each costs `violationDayCost`.
+ *  - NOT_MARKED: never a warning, never uses the quota. Always costs
+ *    `notMarkedDeductionDays`.
+ */
+export function computeViolationDeduction(days, config = {}) {
+  const {
+    maxWarnings = 5,
+    notMarkedDeductionDays = 2,
+    violationDayCost = 0.5,
+  } = config;
+
+  const sorted = [...days].sort((a, b) =>
+    a.date < b.date ? -1 : a.date > b.date ? 1 : 0,
+  );
+
+  const events = [];
+  for (const d of sorted) {
+    if (d.isNotMarked) {
+      events.push({
+        day: d,
+        type: "NOT_MARKED",
+        cost: notMarkedDeductionDays,
+        isWarning: false,
+      });
+    } else {
+      if (d.isLate)
+        events.push({ day: d, type: "LATE", cost: violationDayCost });
+      if (d.isEarlyLogout)
+        events.push({ day: d, type: "EARLY_LOGOUT", cost: violationDayCost });
+      if (d.hasBreakViolation) {
+        (d.breakViolations ?? []).forEach(() =>
+          events.push({ day: d, type: "BREAK", cost: violationDayCost }),
+        );
+      }
+      if (d.isMissedClockOut)
+        events.push({
+          day: d,
+          type: "MISSED_CLOCKOUT",
+          cost: violationDayCost,
+        });
+    }
+  }
+
+  // Warning quota is shared by the non-NOT_MARKED events only
+  let used = 0;
+  for (const ev of events) {
+    if (ev.type === "NOT_MARKED") continue;
+    ev.isWarning = used < maxWarnings;
+    used += 1;
+  }
+
+  for (const d of sorted) d.violationEvents = [];
+  for (const ev of events) {
+    ev.day.violationEvents.push({
+      type: ev.type,
+      cost: ev.cost,
+      isWarning: ev.isWarning,
+    });
+  }
+  for (const d of sorted) {
+    d.dayDeductionDays = d.violationEvents
+      .filter((e) => !e.isWarning)
+      .reduce((s, e) => s + e.cost, 0);
+    d.hasAnyWarning = d.violationEvents.some((e) => e.isWarning);
+    d.isFullyWarning =
+      d.violationEvents.length > 0 &&
+      d.violationEvents.every((e) => e.isWarning);
+  }
+
+  const deductible = events.filter((e) => !e.isWarning);
+  const warned = events.filter((e) => e.isWarning);
+  return {
+    totalEvents: events.length,
+    warningCount: warned.length,
+    maxWarnings,
+    deductibleCount: deductible.length,
+    totalDeductionDays: +deductible.reduce((s, e) => s + e.cost, 0).toFixed(2),
+  };
+}
 
 async function computeSalaryViolationsUncached(opts = {}) {
   const { cycleOffset, month, year, date, employeeId } = opts;
@@ -151,27 +250,28 @@ async function computeSalaryViolationsUncached(opts = {}) {
   ]);
 
   const { loginGraceMinutes, logoutGraceMinutes, breakGrace } = gracePolicy;
-  const violationDayCost       = gracePolicy.violationDayCost       ?? 0.5;
+  const violationDayCost = gracePolicy.violationDayCost ?? 0.5;
   const notMarkedDeductionDays = gracePolicy.notMarkedDeductionDays ?? 2;
+  const maxWarningsPerCycle = gracePolicy.maxWarningsPerCycle ?? 5;
   const bg = {
     MORNING: breakGrace?.MORNING ?? 0,
-    LUNCH:   breakGrace?.LUNCH   ?? 0,
+    LUNCH: breakGrace?.LUNCH ?? 0,
     EVENING: breakGrace?.EVENING ?? 0,
   };
 
   const officeStartMins = hhmmToMinutes(officeTiming.startTime);
-  const officeEndMins   = hhmmToMinutes(officeTiming.endTime);
+  const officeEndMins = hhmmToMinutes(officeTiming.endTime);
 
   // ── Resolve date window ──
   let attFilter = {};
   let windowInfo = null;
   let windowStart = null; // "YYYY-MM-DD" inclusive — for NOT_MARKED walking
-  let windowEnd   = null; // "YYYY-MM-DD" inclusive
+  let windowEnd = null; // "YYYY-MM-DD" inclusive
 
   if (date) {
     attFilter.date = date;
     windowStart = date;
-    windowEnd   = date;
+    windowEnd = date;
   } else if (month) {
     // Resolve the SALARY CYCLE whose END falls in this calendar month.
     // E.g. month=2026-05, startDay=21 → cycle 2026-04-21 .. 2026-05-20.
@@ -186,24 +286,24 @@ async function computeSalaryViolationsUncached(opts = {}) {
     windowInfo = win;
     attFilter.date = { $gte: win.startDate, $lte: win.endDate };
     windowStart = win.startDate;
-    windowEnd   = win.endDate;
+    windowEnd = win.endDate;
   } else if (year) {
     attFilter.date = { $regex: `^${year}` };
     windowStart = `${year}-01-01`;
-    windowEnd   = `${year}-12-31`;
+    windowEnd = `${year}-12-31`;
   } else {
     const offset = parseInt(cycleOffset ?? "0", 10) || 0;
     const win = computeCycleWindow(startDay, offset);
     windowInfo = win;
     attFilter.date = { $gte: win.startDate, $lte: win.endDate };
     windowStart = win.startDate;
-    windowEnd   = win.endDate;
+    windowEnd = win.endDate;
   }
 
   // Optionally scope to one employee (used by the per-employee PDF report)
   if (employeeId) attFilter.employeeId = employeeId;
 
-  const todayStr = getNow().date;   // true server date (IST), not system clock
+  const todayStr = getNow().date; // true server date (IST), not system clock
 
   // ── Cap the window at today ──
   // For an in-progress cycle we must NOT count upcoming days. Trim both the
@@ -214,7 +314,11 @@ async function computeSalaryViolationsUncached(opts = {}) {
     effectiveEnd = todayStr;
     windowEnd = todayStr;
     // Re-apply the capped upper bound to the attendance date filter.
-    if (attFilter.date && typeof attFilter.date === "object" && attFilter.date.$lte) {
+    if (
+      attFilter.date &&
+      typeof attFilter.date === "object" &&
+      attFilter.date.$lte
+    ) {
       attFilter.date.$lte = todayStr;
     } else if (typeof attFilter.date === "object" && attFilter.date.$regex) {
       // month/year regex form → convert to a range capped at today
@@ -224,7 +328,9 @@ async function computeSalaryViolationsUncached(opts = {}) {
 
   // Only the fields the violation maths needs (attendance docs carry photos/locations/etc.)
   const logs = await Attendance.find(attFilter)
-    .select("employeeId date clockIn clockOut lateByMinutes earlyByMinutes breaks.breakType breaks.allowedMinutes breaks.overByMinutes breaks.isBreakViolation permissionEntries.allowedMinutes permissionEntries.overByMinutes")
+    .select(
+      "employeeId date clockIn clockOut lateByMinutes earlyByMinutes breaks.breakType breaks.allowedMinutes breaks.overByMinutes breaks.isBreakViolation permissionEntries.allowedMinutes permissionEntries.overByMinutes",
+    )
     .lean();
 
   // One bulk employee lookup instead of one sequential query per employee
@@ -250,23 +356,23 @@ async function computeSalaryViolationsUncached(opts = {}) {
     //
     // Only fall back to recomputing from current office hours when the stored
     // value is missing (e.g. legacy records saved before the field existed).
-    const clockInMins  = timeStrToMinutes(log.clockIn);
+    const clockInMins = timeStrToMinutes(log.clockIn);
     const clockOutMins = timeStrToMinutes(log.clockOut);
 
     const lateByFromStart =
       log.lateByMinutes != null
         ? log.lateByMinutes // frozen value from that day's office start
-        : (clockInMins != null && clockInMins > officeStartMins
-            ? Math.round(clockInMins - officeStartMins)
-            : 0);
+        : clockInMins != null && clockInMins > officeStartMins
+          ? Math.round(clockInMins - officeStartMins)
+          : 0;
     const isLate = lateByFromStart > loginGraceMinutes;
 
     const earlyByFromEnd =
       log.earlyByMinutes != null
         ? log.earlyByMinutes // frozen value from that day's office end
-        : (clockOutMins != null && clockOutMins < officeEndMins
-            ? Math.round(officeEndMins - clockOutMins)
-            : 0);
+        : clockOutMins != null && clockOutMins < officeEndMins
+          ? Math.round(officeEndMins - clockOutMins)
+          : 0;
     const isEarlyLogout = earlyByFromEnd > logoutGraceMinutes;
 
     const salaryBreakViolations = (log.breaks ?? [])
@@ -274,11 +380,11 @@ async function computeSalaryViolationsUncached(opts = {}) {
       .map((b) => {
         const grace = bg[b.breakType] ?? 0;
         return {
-          breakType:       b.breakType,
-          allowedMinutes:  b.allowedMinutes,
-          overByMinutes:   b.overByMinutes,
-          takenMinutes:    (b.allowedMinutes ?? 0) + b.overByMinutes,
-          graceMinutes:    grace,
+          breakType: b.breakType,
+          allowedMinutes: b.allowedMinutes,
+          overByMinutes: b.overByMinutes,
+          takenMinutes: (b.allowedMinutes ?? 0) + b.overByMinutes,
+          graceMinutes: grace,
         };
       })
       // Violation only counts when the overrun exceeds this break's grace
@@ -289,11 +395,11 @@ async function computeSalaryViolationsUncached(opts = {}) {
     for (const pe of log.permissionEntries ?? []) {
       if (pe.overByMinutes > 0 && pe.overByMinutes > permGrace) {
         salaryBreakViolations.push({
-          breakType:      "PERMISSION",
+          breakType: "PERMISSION",
           allowedMinutes: pe.allowedMinutes ?? 0,
-          overByMinutes:  pe.overByMinutes,
-          takenMinutes:   (pe.allowedMinutes ?? 0) + pe.overByMinutes,
-          graceMinutes:   permGrace,
+          overByMinutes: pe.overByMinutes,
+          takenMinutes: (pe.allowedMinutes ?? 0) + pe.overByMinutes,
+          graceMinutes: permGrace,
         });
       }
     }
@@ -303,23 +409,24 @@ async function computeSalaryViolationsUncached(opts = {}) {
     const isMissedClockOut =
       log.clockIn != null && !log.clockOut && log.date < todayStr;
 
-    if (!isLate && !isEarlyLogout && !hasBreakViolation && !isMissedClockOut) continue;
+    if (!isLate && !isEarlyLogout && !hasBreakViolation && !isMissedClockOut)
+      continue;
 
     const emp = await getEmp(log.employeeId);
 
     dayRecords.push({
-      _id:        log._id,
+      _id: log._id,
       employeeId: log.employeeId,
-      name:       emp ? `${emp.firstName} ${emp.lastName}` : log.employeeId,
+      name: emp ? `${emp.firstName} ${emp.lastName}` : log.employeeId,
       designation: emp?.designation ?? "",
-      department:  emp?.department  ?? "",
-      avatar:      emp?.avatar      ?? null,
-      date:        log.date,
-      clockIn:     log.clockIn  ?? null,
-      clockOut:    log.clockOut ?? null,
+      department: emp?.department ?? "",
+      avatar: emp?.avatar ?? null,
+      date: log.date,
+      clockIn: log.clockIn ?? null,
+      clockOut: log.clockOut ?? null,
 
       isLate,
-      lateByMinutes:  isLate ? lateByFromStart : null,
+      lateByMinutes: isLate ? lateByFromStart : null,
 
       isEarlyLogout,
       earlyByMinutes: isEarlyLogout ? earlyByFromEnd : null,
@@ -344,7 +451,11 @@ async function computeSalaryViolationsUncached(opts = {}) {
   });
 
   dayRecords.sort((a, b) =>
-    a.date > b.date ? -1 : a.date < b.date ? 1 : a.employeeId.localeCompare(b.employeeId)
+    a.date > b.date
+      ? -1
+      : a.date < b.date
+        ? 1
+        : a.employeeId.localeCompare(b.employeeId),
   );
 
   // ── Aggregate per employee ──
@@ -352,13 +463,17 @@ async function computeSalaryViolationsUncached(opts = {}) {
   for (const r of dayRecords) {
     if (!byEmpMap[r.employeeId]) {
       byEmpMap[r.employeeId] = {
-        employeeId:  r.employeeId,
-        name:        r.name,
+        employeeId: r.employeeId,
+        name: r.name,
         designation: r.designation,
-        department:  r.department,
-        avatar:      r.avatar,
-        lateCount: 0, earlyLogoutCount: 0, breakViolationCount: 0,
-        breakViolationDays: 0, missedClockOutCount: 0, notMarkedCount: 0,
+        department: r.department,
+        avatar: r.avatar,
+        lateCount: 0,
+        earlyLogoutCount: 0,
+        breakViolationCount: 0,
+        breakViolationDays: 0,
+        missedClockOutCount: 0,
+        notMarkedCount: 0,
         totalViolationDays: 0,
         totalViolations: 0, // grand total across all violation types
         days: [],
@@ -378,9 +493,29 @@ async function computeSalaryViolationsUncached(opts = {}) {
   }
 
   const byEmployee = Object.values(byEmpMap).map((e) => {
+    // e.totalViolations =
+    //     e.lateCount +
+    //     e.earlyLogoutCount +
+    //     e.breakViolationCount +
+    //     e.missedClockOutCount +
+    //     e.notMarkedCount;
+    //   return e;
+    // });
     e.totalViolations =
-      e.lateCount + e.earlyLogoutCount + e.breakViolationCount +
-      e.missedClockOutCount + e.notMarkedCount;
+      e.lateCount +
+      e.earlyLogoutCount +
+      e.breakViolationCount +
+      e.missedClockOutCount +
+      e.notMarkedCount;
+    // Warnings rule: first N non-NOT_MARKED events are warnings (no cut)
+    const s = computeViolationDeduction(e.days, {
+      maxWarnings: maxWarningsPerCycle,
+      notMarkedDeductionDays,
+      violationDayCost,
+    });
+    e.warningCount = s.warningCount;
+    e.deductibleCount = s.deductibleCount;
+    e.totalDeductionDays = s.totalDeductionDays;
     return e;
   });
   // Most violations first
@@ -391,11 +526,18 @@ async function computeSalaryViolationsUncached(opts = {}) {
     byEmployee,
     windowInfo,
     officeTiming: {
-      startTime:    officeTiming.startTime,
-      endTime:      officeTiming.endTime,
+      startTime: officeTiming.startTime,
+      endTime: officeTiming.endTime,
       graceMinutes: officeTiming.graceMinutes,
     },
-    gracePolicy: { loginGraceMinutes, logoutGraceMinutes, breakGrace: bg, violationDayCost, notMarkedDeductionDays },
+    gracePolicy: {
+      loginGraceMinutes,
+      logoutGraceMinutes,
+      breakGrace: bg,
+      violationDayCost,
+      notMarkedDeductionDays,
+      maxWarningsPerCycle,
+    },
     startDay,
   };
 }
@@ -439,8 +581,8 @@ export const getViolationGracePolicy = async (req, res) => {
       success: true,
       data: gracePolicy,
       officeTiming: {
-        startTime:    officeTiming.startTime,
-        endTime:      officeTiming.endTime,
+        startTime: officeTiming.startTime,
+        endTime: officeTiming.endTime,
         graceMinutes: officeTiming.graceMinutes,
       },
       salaryCycle: { startDay },
@@ -455,18 +597,32 @@ export const getViolationGracePolicy = async (req, res) => {
 export const updateViolationGracePolicy = async (req, res) => {
   invalidateViolationCache();
   try {
-    const { loginGraceMinutes, logoutGraceMinutes, permissionGraceMinutes, breakGrace, violationDayCost, notMarkedDeductionDays } = req.body;
+    const {
+      loginGraceMinutes,
+      logoutGraceMinutes,
+      permissionGraceMinutes,
+      breakGrace,
+      violationDayCost,
+      notMarkedDeductionDays,
+      maxWarningsPerCycle,
+    } = req.body;
     const updatedBy = req.user?.employeeId ?? null;
 
     const update = {};
-    if (loginGraceMinutes  !== undefined) update.loginGraceMinutes  = Number(loginGraceMinutes);
-    if (logoutGraceMinutes !== undefined) update.logoutGraceMinutes = Number(logoutGraceMinutes);
-    if (permissionGraceMinutes !== undefined) update.permissionGraceMinutes = Math.max(0, Number(permissionGraceMinutes) || 0);
+    if (loginGraceMinutes !== undefined)
+      update.loginGraceMinutes = Number(loginGraceMinutes);
+    if (logoutGraceMinutes !== undefined)
+      update.logoutGraceMinutes = Number(logoutGraceMinutes);
+    if (permissionGraceMinutes !== undefined)
+      update.permissionGraceMinutes = Math.max(
+        0,
+        Number(permissionGraceMinutes) || 0,
+      );
 
     if (breakGrace !== undefined) {
       update.breakGrace = {
         MORNING: Number(breakGrace.MORNING ?? 0),
-        LUNCH:   Number(breakGrace.LUNCH   ?? 0),
+        LUNCH: Number(breakGrace.LUNCH ?? 0),
         EVENING: Number(breakGrace.EVENING ?? 0),
       };
     }
@@ -474,21 +630,40 @@ export const updateViolationGracePolicy = async (req, res) => {
     const dayField = (name, value) => {
       if (value === undefined) return null;
       const n = Number(value);
-      if (!Number.isFinite(n) || n < 0 || n > 10) return `${name} must be a number between 0 and 10`;
+      if (!Number.isFinite(n) || n < 0 || n > 10)
+        return `${name} must be a number between 0 and 10`;
       update[name] = Math.round(n * 100) / 100;
       return null;
     };
     const dayErr =
       dayField("violationDayCost", violationDayCost) ||
       dayField("notMarkedDeductionDays", notMarkedDeductionDays);
-    if (dayErr) return res.status(400).json({ success: false, message: dayErr });
+    // if (dayErr)
+    //   return res.status(400).json({ success: false, message: dayErr });
+    if (dayErr)
+      return res.status(400).json({ success: false, message: dayErr });
+
+    // Free warnings per cycle — whole number between 0 and 20
+    if (maxWarningsPerCycle !== undefined) {
+      const w = Number(maxWarningsPerCycle);
+      if (!Number.isInteger(w) || w < 0 || w > 20) {
+        return res
+          .status(400)
+          .json({
+            success: false,
+            message:
+              "maxWarningsPerCycle must be a whole number between 0 and 20",
+          });
+      }
+      update.maxWarningsPerCycle = w;
+    }
 
     if (updatedBy) update.updatedBy = updatedBy;
 
     const doc = await ViolationGracePolicy.findOneAndUpdate(
       { key: "default" },
       { $set: update },
-      { upsert: true, new: true }
+      { upsert: true, new: true },
     );
 
     return res.status(200).json({ success: true, data: doc });
@@ -509,7 +684,12 @@ export const getSalaryViolations = async (req, res) => {
   try {
     const { cycleOffset, month, year, date } = req.query;
 
-    const result = await computeSalaryViolations({ cycleOffset, month, year, date });
+    const result = await computeSalaryViolations({
+      cycleOffset,
+      month,
+      year,
+      date,
+    });
 
     return res.status(200).json({
       success: true,
@@ -543,12 +723,18 @@ export const downloadSalaryViolationReport = async (req, res) => {
     const { cycleOffset, month, year, date, refNo, letterDate } = req.query;
 
     if (!employeeId) {
-      return res.status(400).json({ success: false, message: "employeeId is required" });
+      return res
+        .status(400)
+        .json({ success: false, message: "employeeId is required" });
     }
 
     // Scope the computation to just this employee + window
     const result = await computeSalaryViolations({
-      cycleOffset, month, year, date, employeeId,
+      cycleOffset,
+      month,
+      year,
+      date,
+      employeeId,
     });
 
     // Find this employee's aggregated record
@@ -560,29 +746,37 @@ export const downloadSalaryViolationReport = async (req, res) => {
       name: employeeId,
       designation: "",
       department: "",
-      lateCount: 0, earlyLogoutCount: 0, breakViolationCount: 0,
-      missedClockOutCount: 0, notMarkedCount: 0, totalViolationDays: 0, totalViolations: 0,
+      lateCount: 0,
+      earlyLogoutCount: 0,
+      breakViolationCount: 0,
+      missedClockOutCount: 0,
+      notMarkedCount: 0,
+      totalViolationDays: 0,
+      totalViolations: 0,
       days: [],
     };
 
-    const cycleLabel = result.windowInfo?.label
-      ?? (month || year || date || "Selected period");
+    const cycleLabel =
+      result.windowInfo?.label ?? (month || year || date || "Selected period");
 
     const pdfBuffer = await generateSalaryViolationReport({
       employee: employeeData,
       cycle: {
-        label:     cycleLabel,
+        label: cycleLabel,
         startDate: result.windowInfo?.startDate,
-        endDate:   result.windowInfo?.endDate,
-        startDay:  result.startDay,
+        endDate: result.windowInfo?.endDate,
+        startDay: result.startDay,
       },
       officeTiming: result.officeTiming,
-      gracePolicy:  result.gracePolicy,
+      gracePolicy: result.gracePolicy,
       meta: {
         refNo,
         letterDate,
-        hrName:  req.body?.hrName  || process.env.HR_NAME  || "Hazeena Begum A",
-        hrTitle: req.body?.hrTitle || process.env.HR_TITLE || "SR Executive - Human Resource",
+        hrName: req.body?.hrName || process.env.HR_NAME || "Hazeena Begum A",
+        hrTitle:
+          req.body?.hrTitle ||
+          process.env.HR_TITLE ||
+          "SR Executive - Human Resource",
       },
     });
 

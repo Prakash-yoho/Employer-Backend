@@ -2,6 +2,7 @@ import jwt from 'jsonwebtoken';
 import BlacklistedToken from '../model/BlacklistedToken.js';
 import EmployerUser from '../model/EmployerUser.js';
 import Employee from '../model/Employee.js';
+import { canUseApi } from '../utils/pageAccess.js';
 
 export const authenticate = async (req, res, next) => {
     try {
@@ -34,6 +35,16 @@ export const authenticate = async (req, res, next) => {
             return res.status(401).json({
                 success: false,
                 message: 'User account is deactivated'
+            });
+        }
+
+        // Admin-managed page access: a restricted HR user cannot call the APIs
+        // that belong exclusively to a page they were not granted.
+        if (!canUseApi(user, req.baseUrl)) {
+            return res.status(403).json({
+                success: false,
+                code: 'PAGE_ACCESS_DENIED',
+                message: 'You do not have access to this section. Please contact your Admin.'
             });
         }
 

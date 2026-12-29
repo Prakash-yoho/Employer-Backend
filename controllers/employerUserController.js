@@ -788,3 +788,77 @@ export const updateMyProfile = async (req, res) => {
         });
     }
 };
+// ── PAGE ACCESS (Admin manages which tabs each HR can open) ───────────────────
+import { PAGE_CATALOG, PAGE_KEYS } from '../utils/pageAccess.js';
+
+// GET /api/employer/access/users  (admin) – HR users with their page access
+export const listHrPageAccess = async (req, res) => {
+    try {
+        const users = await EmployerUser.find({ role: 'EMPLOYER_HR' })
+            .select('firstName lastName email isActive pageAccess')
+            .sort({ firstName: 1 })
+            .lean();
+        return res.status(200).json({
+            success: true,
+            data: {
+                catalog: PAGE_CATALOG,
+                users: users.map((u) => ({
+                    _id: u._id,
+                    name: `${u.firstName} ${u.lastName}`.trim(),
+                    email: u.email,
+                    isActive: u.isActive,
+                    restricted: !!u.pageAccess?.restricted,
+                    pages: u.pageAccess?.pages || [],
+                })),
+            },
+        });
+    } catch (error) {
+        console.error('listHrPageAccess:', error);
+        return res.status(500).json({ success: false, message: 'Server error' });
+    }
+};
+
+// PUT /api/employer/access/users/:id  (admin)  body: { restricted: boolean, pages: string[] }
+export const updateHrPageAccess = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: 'Invalid user ID' });
+        }
+        const restricted = req.body?.restricted === true;
+        const pages = Array.isArray(req.body?.pages) ? req.body.pages : [];
+        const clean = [...new Set(pages.filter((p) => typeof p === 'string' && PAGE_KEYS.has(p)))];
+
+        const user = await EmployerUser.findById(id);
+        if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+        if (user.role !== 'EMPLOYER_HR') {
+            return res.status(400).json({ success: false, message: 'Page access can only be set for HR users' });
+        }
+
+        user.pageAccess = { restricted, pages: restricted ? clean : [] };
+        await user.save();
+
+        return res.status(200).json({
+            success: true,
+            message: restricted
+                ? `Access updated — ${clean.length} page${clean.length === 1 ? '' : 's'} allowed`
+                : 'Full access restored',
+            data: { _id: user._id, restricted, pages: user.pageAccess.pages },
+        });
+    } catch (error) {
+        console.error('updateHrPageAccess:', error);
+        return res.status(500).json({ success: false, message: 'Server error' });
+    }
+};
+
+// GET /api/employer/access/me – the signed-in user's own page access
+export const getMyPageAccess = async (req, res) => {
+    const pa = req.user?.pageAccess;
+    return res.status(200).json({
+        success: true,
+        data: {
+            restricted: req.user?.role === 'EMPLOYER_HR' && !!pa?.restricted,
+            pages: pa?.pages || [],
+        },
+    });
+};

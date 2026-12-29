@@ -23,6 +23,7 @@ import permissionRoutes from './routes/permissionRoutes.js'
 import OfficeTimingRoutes from './routes/Officetimingroutes.js'
 import PhaseScheduleRoutes from './routes/PhaseScheduleRoutes.js'
 import projectRoutes from './routes/projectmanagementRoute.js'
+import annexureRoutes from "./routes/annexureRoutes.js";
 import cors from 'cors'
 import cron from "node-cron"
 import { clearExpiredAssignments } from './utils/clearExpiredAssignments.js'
@@ -114,6 +115,7 @@ app.use("/api/projects", projectRoutes)
 app.use("/api/announcements", announcementRoutes)
 app.use("/api/salaryviolations", Violationgracepolicyroutes);
 app.use("/api/payslips", payrollRoutes);
+app.use("/api/annexures", annexureRoutes);
 app.use("/api/audit-logs", auditLogRoutes); // Admin only
 
 // ─── CRON JOBS ────────────────────────────────────────────────────────────────
